@@ -1,0 +1,14 @@
+[Unit]
+Description=TrumpPlus Daily Automation
+After=network.target redis.service postgresql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/TrumpPlus
+EnvironmentFile=/opt/TrumpPlus/.env
+ExecStart=/opt/TrumpPlus/.venv/bin/python -m app.jobs.trumpplus_automation
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

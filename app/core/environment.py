@@ -46,12 +46,22 @@ def load_environment() -> EnvironmentConfig:
 
 def security_health() -> dict[str, Any]:
     config = load_environment()
+    bilibili_upload_enabled = os.getenv("TRUMPPLUS_BILIBILI_UPLOAD_ENABLED", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     return {
         "app_env": config.app_env,
         "auth_mode": config.auth_mode,
         "insecure_auth_stub": config.insecure_auth_stub,
         "manual_publish_only": True,
-        "platform_publish_api_enabled": False,
+        "platform_publish_api_available": True,
+        "platform_publish_api_enabled": bilibili_upload_enabled,
+        "platform_publish_provider": "biliup_cli",
+        "automatic_platform_publishing": False,
+        "platform_publish_confirmation_required": True,
         "truth_social_direct_scraper_enabled": False,
         "dangerous_config_warnings": list(config.dangerous_config_warnings),
         "permissions_policy_loaded": Path("app/config/approval_policy.yaml").exists(),

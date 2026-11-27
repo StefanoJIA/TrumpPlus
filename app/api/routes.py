@@ -3,6 +3,8 @@ from datetime import date as dt_date, datetime, timedelta, timezone
 import hashlib
 import csv
 import json
+import os
+import re
 import secrets
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ from app.models import (
     FinalVideo,
     Invite,
     PlatformPackage,
+    PlatformPublishAttempt,
     Post,
     RenderPackage,
     SafetyReview,
@@ -59,6 +62,7 @@ from app.services.feed_readiness_validator import FeedReadinessValidator
 from app.services.evidence_query_builder import EvidenceQueryBuilder
 from app.services.evidence_report_builder import EvidenceReportBuilder
 from app.services.platform_package_builder import PlatformPackageBuilder
+from app.services.bilibili_publisher import BilibiliPublisher, BilibiliPublishError
 from app.services.invariant_checker import InvariantChecker
 from app.services.next_action_service import NextActionService
 from app.services.ops_dashboard import OpsDashboardService
@@ -71,6 +75,7 @@ from app.services.source_policy import SourcePolicy
 from app.services.tts_policy import TTSPolicy
 from app.services.topic_selector import TopicSelector
 from app.services.status_timeline_builder import StatusTimelineBuilder
+from app.services.trumpplus_pipeline import RUN_KINDS, TrumpPlusPipelineService
 from app.services.visual_planner import VisualPlanner
 from app.services.voice_qa import VoiceQA
 from app.services.workspace_service import WorkspaceService
@@ -93,7 +98,7 @@ class ManualIngestRequest(BaseModel):
 
 
 class GenerateBriefRequest(BaseModel):
-    limit: int = Field(default=4, ge=2, le=4)
+    limit: int = Field(default=5, ge=2, le=5)
     production_only: bool = False
     post_ids: list[int] | None = None
     topic_metadata: dict[str, Any] | None = None
@@ -215,7 +220,7 @@ class EditorialCalendarScheduleRequest(BaseModel):
     date: dt_date | None = None
     slot_name: str = Field(default="daily_brief", min_length=1)
     target_platforms: list[str] = Field(default_factory=lambda: ["bilibili", "xiaohongshu", "douyin", "youtube_shorts"])
-    planned_duration: int = Field(default=60, ge=45, le=90)
+    planned_duration: int = Field(default=90, ge=45, le=180)
     assigned_editor: str | None = None
     publish_window_note: str | None = None
     reviewer_name: str = Field(min_length=1)
@@ -225,6 +230,19 @@ class EditorialCalendarScheduleRequest(BaseModel):
 class RunNextStepRequest(BaseModel):
     reviewer_name: str | None = None
     reviewer_note: str | None = None
+
+
+class TrumpPlusPipelineRunRequest(BaseModel):
+    kind: str = Field(default="daily")
+
+
+class BilibiliPublishRequest(BaseModel):
+    confirmation: str = Field(min_length=1)
+    reviewer_note: str = Field(min_length=1)
+    tid: int | None = Field(default=None, ge=1)
+    title_index: int = Field(default=0, ge=0, le=2)
+    copyright: int = Field(default=1, ge=1, le=2)
+    source: str | None = None
 
 
 class InviteCreateRequest(BaseModel):
@@ -629,6 +647,7 @@ def _entity_workspace_id(db: Session, entity_type: str, entity_id: int) -> int |
         "render_package": RenderPackage,
         "final_video": FinalVideo,
         "platform_package": PlatformPackage,
+        "platform_publish_attempt": PlatformPublishAttempt,
         "invite": Invite,
         "api_token": ApiToken,
         "admin": Workspace,
@@ -777,6 +796,7 @@ def _brief_payload(brief: BriefScript, db: Session) -> dict[str, Any]:
         select(PlatformPackage).where(PlatformPackage.brief_id == brief.id).order_by(PlatformPackage.id.desc())
     ).first()
     gate_report = FactCheckQualityGate().evaluate(db, brief)
+    script_metadata = _script_metadata_from_brief(brief)
     return {
         "id": brief.id,
         "status": brief.status,
@@ -794,6 +814,8 @@ def _brief_payload(brief: BriefScript, db: Session) -> dict[str, Any]:
             "text": brief.script_text,
             "subtitle_draft": brief.subtitle_draft,
             "sources": brief.sources,
+            "style_profile": script_metadata["style_profile"],
+            "segments": script_metadata["segments"],
         },
         "visual_plan": brief.visual_plan,
         "safety_review": None
@@ -858,6 +880,49 @@ def _brief_payload(brief: BriefScript, db: Session) -> dict[str, Any]:
         },
         "fact_check_quality_gate": gate_report,
     }
+
+
+def _script_metadata_from_brief(brief: BriefScript) -> dict[str, Any]:
+    metadata = brief.metadata_json or {}
+    style_profile = metadata.get("script_style_profile") or {"name": "trump_plus_news_explainer"}
+    stored_segments = metadata.get("script_segments")
+    if stored_segments:
+        return {"style_profile": style_profile, "segments": stored_segments}
+    lines = [line.strip() for line in (brief.script_text or "").splitlines() if line.strip()]
+    segments = []
+    for index, line in enumerate(lines, start=1):
+        source_index = None
+        match = re.search(r"第\s*(\d+)\s*个信号", line)
+        if match:
+            source_index = max(0, int(match.group(1)) - 1)
+        else:
+            signal_words = {"一": 0, "二": 1, "三": 2}
+            word_match = re.search(r"第\s*([一二三])\s*个信号", line)
+            if word_match:
+                source_index = signal_words[word_match.group(1)]
+        kind = _script_segment_kind(line, source_index)
+        segments.append({"kind": kind, "text": line, "source_index": source_index})
+    return {"style_profile": style_profile, "segments": segments}
+
+
+def _script_segment_kind(line: str, source_index: int | None) -> str:
+    if line.startswith("特朗普日更") or line.startswith("Trump Plus"):
+        return "show_open" if line.startswith("特朗普日更") else "show_close"
+    if source_index is not None:
+        return "signal"
+    if "不是他又发" in line or "三个权力信号同时出现" in line:
+        return "hook"
+    if "议题控制权测试" in line:
+        return "context"
+    if "真正重要的不是" in line or "特朗普阵营要讲的不是" in line or "这不是简单审美" in line or "权力符号" in line:
+        return "signal_judgment"
+    if "不要分开看" in line or "共同指向同一件事" in line or "叙事入口" in line:
+        return "bridge"
+    if "公开信息只能说明趋势" in line or "不能说结果已经确定" in line:
+        return "safety"
+    if "接下来重点看两个信号" in line or "接下来重点盯两个信号" in line:
+        return "watch_next"
+    return "narration"
 
 
 def _build_export_payload(brief_payload: dict[str, Any]) -> dict[str, Any]:
@@ -1148,6 +1213,47 @@ def daily_run_page(
             "current_user": _user_payload(current_user),
         },
     )
+
+
+@router.get("/trumpplus/automation/status")
+def trumpplus_automation_status(
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    payload = TrumpPlusPipelineService().status(db)
+    security = security_health()
+    payload["current_user"] = _user_payload(current_user)
+    payload["local_stub_controls_enabled"] = security["app_env"] in {"local", "test"} and security["auth_mode"] == "header_stub"
+    return payload
+
+
+@router.get("/trumpplus/automation", response_class=HTMLResponse)
+def trumpplus_automation_page(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> HTMLResponse:
+    payload = TrumpPlusPipelineService().status(db)
+    security = security_health()
+    local_stub_controls_enabled = security["app_env"] in {"local", "test"} and security["auth_mode"] == "header_stub"
+    payload["current_user"] = _user_payload(current_user)
+    payload["local_stub_controls_enabled"] = local_stub_controls_enabled
+    payload["can_run_pipeline"] = current_user.role == "admin" or local_stub_controls_enabled
+    return templates.TemplateResponse(request, "trumpplus_automation.html", payload)
+
+
+@router.post("/trumpplus/automation/run")
+def run_trumpplus_automation(
+    request: TrumpPlusPipelineRunRequest,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    PermissionService().assert_allowed(db, current_user, current_user.role == "admin", "trumpplus_automation_run")
+    if request.kind not in RUN_KINDS:
+        raise HTTPException(status_code=400, detail=f"kind must be one of {sorted(RUN_KINDS)}")
+    result = TrumpPlusPipelineService().run_once(request.kind)
+    result["current_user"] = _user_payload(current_user)
+    return result
 
 
 @router.get("/workspaces/current")
@@ -1732,7 +1838,7 @@ def generate_brief_from_topic(
     }
     payload = generate_brief(
         GenerateBriefRequest(
-            limit=min(4, max(2, len(topic.selected_post_ids))),
+            limit=min(5, max(2, len(topic.selected_post_ids))),
             production_only=True,
             post_ids=topic.selected_post_ids,
             topic_metadata=metadata,
@@ -2805,6 +2911,8 @@ def generate_brief(
     metadata.setdefault("created_by", current_user.username)
     metadata.setdefault("created_by_role", current_user.role)
     metadata.setdefault("workspace_id", current_user.workspace_id)
+    metadata.setdefault("script_style_profile", script_payload.get("style_profile"))
+    metadata.setdefault("script_segments", script_payload.get("segments"))
     brief = BriefScript(
         workspace_id=_workspace_id(current_user),
         status="blocked" if safety_payload["overall_status"] == "blocked" else "needs_review",
@@ -3486,7 +3594,9 @@ def generate_final_video(
     try:
         tts_status = _tts_status_payload(brief.id)
         tts_dir = _tts_dir(brief.id) if tts_status["status"] == "ready" else None
-        report = FFMpegRenderer().render(render_dir, output_dir, voice="neutral_zh", tts_dir=tts_dir)
+        voice = os.getenv("TRUMPPLUS_TTS_VOICE", "neutral_zh")
+        TTSPolicy().validate_voice_name(voice)
+        report = FFMpegRenderer().render(render_dir, output_dir, voice=voice, tts_dir=tts_dir)
         final_video.status = "rendered"
         final_video.video_path = report["files"]["final_video"]
         final_video.report_path = report["files"]["render_report"]
@@ -3664,6 +3774,8 @@ def generate_platform_package(
                 "video_path": final_video.video_path,
                 "duration_seconds": final_video.duration_seconds,
                 "tts_provider": final_video.tts_provider,
+                "report_path": final_video.report_path,
+                "render_package_dir": final_video.render_package.output_dir if final_video.render_package else None,
             },
         )
         blocking = result["qa_report"]["blocking_errors"] or result["copy_compliance_report"]["blocking_errors"]
@@ -3690,6 +3802,7 @@ def generate_platform_package(
         "evidence_summary": result["evidence_summary"],
         "fact_check_quality_gate": result["fact_check_quality_gate"],
         "platform_copies": result["platform_copies"],
+        "cover_assets": result.get("cover_assets", {}),
     }
 
 
@@ -3732,6 +3845,186 @@ def download_platform_package(
     if not package_path.exists():
         raise HTTPException(status_code=404, detail="Platform package zip is missing")
     return FileResponse(package_path, media_type="application/zip", filename=f"daily_truth_platform_package_{brief_id}.zip")
+
+
+def _bilibili_publish_context(
+    brief_id: int,
+    db: Session,
+    current_user: CurrentUser,
+) -> tuple[BriefScript, PlatformPackage, BilibiliPublisher, Path]:
+    brief = db.get(BriefScript, brief_id)
+    if brief is None:
+        raise HTTPException(status_code=404, detail="Brief not found")
+    _assert_same_workspace(brief, current_user, "Brief not found")
+    platform_package = _latest_platform_package(db, brief_id, current_user.workspace_id)
+    if platform_package is None or platform_package.status != "generated" or not platform_package.output_dir:
+        raise HTTPException(status_code=409, detail="A generated platform package is required before Bilibili upload")
+    publisher = BilibiliPublisher()
+    try:
+        package_dir = publisher.resolve_package_dir(brief_id, platform_package.output_dir)
+    except BilibiliPublishError as exc:
+        raise HTTPException(status_code=404, detail={"code": exc.code, "message": str(exc)}) from exc
+    return brief, platform_package, publisher, package_dir
+
+
+@router.get("/briefs/{brief_id}/bilibili-publish/preview")
+def preview_bilibili_publish(
+    brief_id: int,
+    tid: int | None = None,
+    title_index: int = 0,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    PermissionService().assert_allowed(
+        db,
+        current_user,
+        PermissionService().can_publish_platform(current_user),
+        "bilibili_publish_preview",
+        entity_type="brief",
+        entity_id=brief_id,
+    )
+    _, _, publisher, package_dir = _bilibili_publish_context(brief_id, db, current_user)
+    try:
+        return publisher.preview(package_dir, tid=tid, title_index=title_index)
+    except BilibiliPublishError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
+
+
+@router.post("/briefs/{brief_id}/bilibili-publish")
+def publish_to_bilibili(
+    brief_id: int,
+    request: BilibiliPublishRequest,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    PermissionService().assert_allowed(
+        db,
+        current_user,
+        PermissionService().can_publish_platform(current_user),
+        "bilibili_publish",
+        entity_type="brief",
+        entity_id=brief_id,
+    )
+    _, platform_package, publisher, package_dir = _bilibili_publish_context(brief_id, db, current_user)
+    try:
+        preview = publisher.preview(package_dir, tid=request.tid, title_index=request.title_index)
+    except BilibiliPublishError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
+    if request.confirmation != publisher.CONFIRMATION_PHRASE:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "confirmation_required",
+                "message": f"Set confirmation to {publisher.CONFIRMATION_PHRASE} after human review.",
+            },
+        )
+    if not preview["ready_to_publish"]:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "publish_gate_blocked",
+                "content_blockers": preview["content_blockers"],
+                "configuration_blockers": preview["configuration_blockers"],
+            },
+        )
+
+    attempt = PlatformPublishAttempt(
+        workspace_id=_workspace_id(current_user),
+        brief_id=brief_id,
+        platform_package_id=platform_package.id,
+        platform="bilibili",
+        provider="biliup_cli",
+        status="uploading",
+        request_json={
+            "tid": preview["tid"],
+            "title_index": request.title_index,
+            "title": preview["title"],
+            "copyright": request.copyright,
+            "source": request.source if request.copyright == 2 else None,
+            "confirmation_received": True,
+            "reviewer_note": request.reviewer_note,
+        },
+        requested_by=current_user.username,
+    )
+    db.add(attempt)
+    db.flush()
+    _audit(db, "platform_publish_attempt", attempt.id, "bilibili_upload_started", current_user, request.reviewer_note)
+    db.commit()
+
+    try:
+        result = publisher.publish(
+            package_dir,
+            confirmation=request.confirmation,
+            tid=request.tid,
+            title_index=request.title_index,
+            copyright=request.copyright,
+            source=request.source,
+        )
+    except BilibiliPublishError as exc:
+        attempt.status = "failed"
+        attempt.error_message = str(exc)
+        attempt.response_json = {"code": exc.code, **exc.details}
+        _audit(db, "platform_publish_attempt", attempt.id, "bilibili_upload_failed", current_user, exc.code)
+        db.commit()
+        status_code = 502 if exc.code in {"biliup_failed", "upload_timeout", "uploader_start_failed"} else 409
+        raise HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
+
+    attempt.status = str(result.get("status") or "submitted")
+    attempt.external_id = result.get("external_id")
+    attempt.external_url = result.get("external_url")
+    attempt.response_json = result
+    _audit(db, "platform_publish_attempt", attempt.id, "bilibili_upload_submitted", current_user, result.get("external_id"))
+    db.commit()
+    db.refresh(attempt)
+    return {
+        "attempt_id": attempt.id,
+        "status": attempt.status,
+        "brief_id": brief_id,
+        "platform_package_id": platform_package.id,
+        "provider": attempt.provider,
+        "external_id": attempt.external_id,
+        "external_url": attempt.external_url,
+        "automatic_publishing": False,
+        "result_path": str(package_dir / publisher.RESULT_FILENAME),
+    }
+
+
+@router.get("/briefs/{brief_id}/bilibili-publish/attempts")
+def list_bilibili_publish_attempts(
+    brief_id: int,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    brief = db.get(BriefScript, brief_id)
+    if brief is None:
+        raise HTTPException(status_code=404, detail="Brief not found")
+    _assert_same_workspace(brief, current_user, "Brief not found")
+    attempts = db.scalars(
+        select(PlatformPublishAttempt)
+        .where(
+            PlatformPublishAttempt.brief_id == brief_id,
+            PlatformPublishAttempt.workspace_id == current_user.workspace_id,
+            PlatformPublishAttempt.platform == "bilibili",
+        )
+        .order_by(PlatformPublishAttempt.id.desc())
+    ).all()
+    return {
+        "brief_id": brief_id,
+        "attempts": [
+            {
+                "id": item.id,
+                "status": item.status,
+                "provider": item.provider,
+                "external_id": item.external_id,
+                "external_url": item.external_url,
+                "requested_by": item.requested_by,
+                "created_at": item.created_at.isoformat() if item.created_at else None,
+                "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+                "error_message": item.error_message,
+            }
+            for item in attempts
+        ],
+    }
 
 
 @router.get("/briefs/{brief_id}/video-asset")

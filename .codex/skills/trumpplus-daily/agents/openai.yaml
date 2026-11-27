@@ -1,0 +1,4 @@
+interface:
+  display_name: "TrumpPlus Daily"
+  short_description: "Build and operate the TrumpPlus daily video workflow"
+  default_prompt: "Use the TrumpPlus project workflow to collect permitted sources, generate and QA one publish package, or diagnose a failed daily run."

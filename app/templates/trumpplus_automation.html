@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Trump Plus 自动化流水线</title>
+    <style>
+      :root { color-scheme: light; --ink: #1f2328; --muted: #5f6673; --line: #d8dee8; --panel: #ffffff; --bg: #f5f7fa; --accent: #0b57d0; --ok: #137333; --warn: #8a5a00; --bad: #b3261e; }
+      * { box-sizing: border-box; }
+      body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+      main { max-width: 1280px; margin: 0 auto; padding: 24px; }
+      header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 18px; }
+      h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: 0; }
+      h2 { font-size: 18px; margin: 0 0 12px; }
+      p { margin: 0; color: var(--muted); line-height: 1.55; }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 16px; }
+      button { appearance: none; border: 1px solid var(--accent); background: var(--accent); color: white; border-radius: 6px; padding: 9px 12px; font-size: 14px; cursor: pointer; }
+      button.secondary { background: white; color: var(--accent); }
+      button.subtle { background: #eef2f7; color: var(--ink); border-color: #cfd6e3; }
+      button:disabled { opacity: .45; cursor: not-allowed; }
+      code { background: #eef2f7; padding: 2px 5px; border-radius: 4px; }
+      pre { margin: 0; white-space: pre-wrap; overflow: auto; max-height: 280px; background: #101418; color: #eef2f7; padding: 12px; border-radius: 6px; font-size: 12px; }
+      .notice { border-color: #f6d365; background: #fff8e6; }
+      .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+      .two { display: grid; grid-template-columns: 1.2fr .8fr; gap: 16px; align-items: start; }
+      .metric { border: 1px solid var(--line); border-radius: 6px; padding: 12px; background: #fbfcfe; min-height: 82px; }
+      .metric strong { display: block; font-size: 22px; margin-top: 4px; }
+      .step { display: grid; grid-template-columns: 220px 1fr 180px; gap: 14px; align-items: start; border-top: 1px solid #eef1f5; padding: 15px 0; }
+      .step:first-child { border-top: 0; padding-top: 0; }
+      .step h3 { margin: 0 0 6px; font-size: 16px; }
+      .kv { width: 100%; border-collapse: collapse; font-size: 13px; }
+      .kv th, .kv td { text-align: left; vertical-align: top; border-bottom: 1px solid #eef1f5; padding: 6px; }
+      .kv th { width: 230px; color: var(--muted); font-weight: 600; }
+      .status-ok { color: var(--ok); font-weight: 700; }
+      .status-warn { color: var(--warn); font-weight: 700; }
+      .status-bad { color: var(--bad); font-weight: 700; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+      .runbar { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; }
+      .runsteps { display: flex; flex-wrap: wrap; gap: 8px; }
+      .pill { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: #fbfcfe; border-radius: 999px; padding: 7px 10px; font-size: 13px; }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: #aab2c0; }
+      .dot.running { background: var(--warn); }
+      .dot.ok { background: var(--ok); }
+      .dot.failed { background: var(--bad); }
+      .links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .links a, .links span { display: block; border: 1px solid var(--line); border-radius: 6px; padding: 9px; background: #fbfcfe; overflow-wrap: anywhere; }
+      #run-output { display: none; }
+      @media (max-width: 900px) {
+        header, .two, .step { display: block; }
+        .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .actions { justify-content: flex-start; margin-top: 12px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Trump Plus 自动化流水线</h1>
+          <p>每日内容自动化提取、存储、审核、生成视频。当前页面只做本地制作与人工发布前准备，不连接任何平台发布 API。</p>
+        </div>
+        <div class="actions">
+          <button onclick="runFullPipeline()" {% if not can_run_pipeline %}disabled{% endif %}>运行全流程</button>
+          <button class="secondary" onclick="refreshStatus()">刷新状态</button>
+        </div>
+      </header>
+
+      <section class="notice">
+        <h2>合规边界</h2>
+        <p>Manual publish only。无自动上传、无平台发布 API、无口型视频、无公众人物仿声、不生成假 Truth Social 截图。来源与 AI 辅助说明保留在片尾卡、platform package、trace/report 文件中。</p>
+        {% if local_stub_controls_enabled %}
+        <p>本地模式已启用页面运行控件；点击运行时会使用 header_stub 的本地 admin 头，仅适用于 local/test。</p>
+        {% endif %}
+      </section>
+
+      <section>
+        <h2>一键运行</h2>
+        <div class="runbar">
+          <div>
+            <div class="runsteps">
+              <span class="pill"><span id="dot-collect" class="dot"></span>采集并存储</span>
+              <span class="pill"><span id="dot-review" class="dot"></span>审核与推广</span>
+              <span class="pill"><span id="dot-video" class="dot"></span>生成视频与平台包</span>
+            </div>
+            <p id="run-summary" style="margin-top:10px;">等待运行。全流程不会自动发布。</p>
+          </div>
+          <div class="actions">
+            <button onclick="runFullPipeline()" {% if not can_run_pipeline %}disabled{% endif %}>一键全流程</button>
+            <button class="secondary" onclick="runPipeline('video')" {% if not can_run_pipeline %}disabled{% endif %}>只生成视频</button>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>当前状态</h2>
+        <div class="grid">
+          <div class="metric">待审核来源<strong>{{ summary.pending_source_reviews }}</strong></div>
+          <div class="metric">已推广内容<strong>{{ summary.promoted_posts }}</strong></div>
+          <div class="metric">已生成视频<strong>{{ summary.rendered_videos }}</strong></div>
+          <div class="metric">平台包<strong>{{ summary.platform_packages }}</strong></div>
+        </div>
+      </section>
+
+      <section class="two">
+        <div>
+          <h2>自动执行时间</h2>
+          <table class="kv">
+            <tr><th>时区</th><td>{{ schedule.timezone }}</td></tr>
+            <tr><th>每日采集</th><td>{{ schedule.collect }}</td></tr>
+            <tr><th>截止提醒</th><td>{{ schedule.cutoff }}</td></tr>
+            <tr><th>自动审核</th><td>{{ schedule.auto_review }}</td></tr>
+            <tr><th>生成视频</th><td>{{ schedule.video }}</td></tr>
+            <tr><th>人工复核提醒</th><td>{{ schedule.review_notice }}</td></tr>
+          </table>
+        </div>
+        <div>
+          <h2>最新产物</h2>
+          <div class="links">
+            {% if artifact_links.final_video_path %}<span>视频：{{ artifact_links.final_video_path }}</span>{% endif %}
+            {% if artifact_links.platform_package_path %}<span>平台包：{{ artifact_links.platform_package_path }}</span>{% endif %}
+            {% if artifact_links.production_console %}<a href="{{ artifact_links.production_console }}">打开生产控制台</a>{% endif %}
+            {% if artifact_links.final_video_download %}<a href="{{ artifact_links.final_video_download }}">下载 final_video.mp4</a>{% endif %}
+            {% if artifact_links.platform_package_download %}<a href="{{ artifact_links.platform_package_download }}">下载平台包</a>{% endif %}
+            {% if artifact_links.daily_run_report %}<span>报告：{{ artifact_links.daily_run_report }}</span>{% endif %}
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>流程</h2>
+        {% for step in pipeline %}
+        <div class="step">
+          <div>
+            <h3>{{ step.label }}</h3>
+            <p><code>{{ step.key }}</code></p>
+          </div>
+          <div>
+            <p>{{ step.description }}</p>
+            <table class="kv">
+              {% for key, value in step.status.items() %}
+              <tr><th>{{ key }}</th><td>{{ value }}</td></tr>
+              {% endfor %}
+            </table>
+          </div>
+          <div class="actions">
+            {% if step.key in ["collect", "review", "video"] %}
+            <button class="subtle" onclick="runPipeline('{{ step.key }}')" {% if not can_run_pipeline %}disabled{% endif %}>运行此步</button>
+            {% endif %}
+          </div>
+        </div>
+        {% endfor %}
+      </section>
+
+      <section id="run-output">
+        <h2>运行结果</h2>
+        <pre id="run-output-text"></pre>
+      </section>
+
+      <section>
+        <h2>常用页面</h2>
+        <div class="links">
+          <a href="/sources/review-page">来源审核队列</a>
+          <a href="/editorial/console">编辑控制台</a>
+          <a href="/ops/dashboard">Ops Dashboard</a>
+          <a href="/daily-runs/today/page">今日 Daily Run</a>
+          <a href="/trumpplus/automation/status">状态 JSON</a>
+          <a href="/daily-runs/latest">最新日报 JSON</a>
+        </div>
+      </section>
+    </main>
+    <script>
+      const localStubControlsEnabled = {{ local_stub_controls_enabled | tojson }};
+      const runHeaders = {"Content-Type": "application/json"};
+      if (localStubControlsEnabled) {
+        runHeaders["X-User-Name"] = "trumpplus-web-admin";
+        runHeaders["X-User-Role"] = "admin";
+      }
+
+      function setStepState(kind, state) {
+        const dot = document.getElementById(`dot-${kind}`);
+        if (!dot) return;
+        dot.className = `dot ${state || ""}`.trim();
+      }
+
+      function setSummary(message) {
+        document.getElementById("run-summary").textContent = message;
+      }
+
+      async function runFullPipeline() {
+        const output = document.getElementById("run-output");
+        const text = document.getElementById("run-output-text");
+        output.style.display = "block";
+        text.textContent = "";
+        const results = {};
+        for (const kind of ["collect", "review", "video"]) {
+          setStepState(kind, "running");
+          setSummary(`正在运行：${kind}`);
+          const payload = await runPipeline(kind, {quiet: true});
+          results[kind] = payload;
+          const ok = payload && payload.status === "ok";
+          setStepState(kind, ok ? "ok" : "failed");
+          text.textContent = JSON.stringify(results, null, 2);
+          if (!ok) {
+            setSummary(`${kind} 失败，请查看运行结果。`);
+            return;
+          }
+        }
+        setSummary("全流程完成：已生成本地视频/平台包，仍需人工发布。");
+        setTimeout(() => window.location.reload(), 1600);
+      }
+
+      async function runPipeline(kind) {
+        const options = arguments[1] || {};
+        const output = document.getElementById("run-output");
+        const text = document.getElementById("run-output-text");
+        if (!options.quiet) {
+          output.style.display = "block";
+          text.textContent = `正在运行 ${kind} ...`;
+          setStepState(kind, "running");
+          setSummary(`正在运行：${kind}`);
+        }
+        const response = await fetch("/trumpplus/automation/run", {
+          method: "POST",
+          headers: runHeaders,
+          body: JSON.stringify({kind})
+        });
+        const payload = await response.json().catch(async () => ({error: await response.text()}));
+        if (!options.quiet) {
+          text.textContent = JSON.stringify(payload, null, 2);
+          setStepState(kind, response.ok && payload.status === "ok" ? "ok" : "failed");
+          setSummary(response.ok && payload.status === "ok" ? `${kind} 完成。` : `${kind} 失败，请查看运行结果。`);
+        }
+        if (response.ok && !options.quiet) {
+          setTimeout(() => window.location.reload(), 1200);
+        }
+        return payload;
+      }
+      function refreshStatus() {
+        window.location.reload();
+      }
+    </script>
+  </body>
+</html>

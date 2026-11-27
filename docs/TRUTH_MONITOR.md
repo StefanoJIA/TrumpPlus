@@ -11,7 +11,7 @@
 - `app/adapters/truth_intake_bridge.py`：把未注入的 `truth_posts` 转成 `SourceReviewItem`，进入 source review queue。
 - `app/notifier/telegram.py`：向 Telegram 发送新帖通知，token 为空时静默跳过。
 - `app/jobs/truth_monitor_job.py`：串联 fetch、dedup、download、save、notify、intake 注入。
-- `app/jobs/truth_scheduler.py`：使用 APScheduler 每 15 分钟运行一次 monitor job。
+- `app/jobs/truth_scheduler.py`：旧版独立 monitor scheduler；当前 Trump Plus 日更生产流程改由 `app/jobs/trumpplus_automation.py` 在每天制作前单次运行采集。
 
 额外辅助文件：
 
@@ -70,7 +70,7 @@ sudo systemctl status truth-monitor
 
 ## 数据流说明
 
-Truth monitor 每 15 分钟读取 `@realDonaldTrump` 的公开 Truth Social API 返回，清洗 HTML 得到纯文本，使用 Redis 去重，下载媒体文件，把结构化数据写入 `truth_posts`，可选发送 Telegram 通知，然后通过 intake bridge 转成 `SourceReviewItem`。后续仍进入已有的 source review queue，由人工审核后再进入 evidence、brief、video 和 platform package 流程。
+当前 Trump Plus 日更生产流程在每天制作前读取一次 `@realDonaldTrump` 的公开 Truth Social API 返回，清洗 HTML 得到纯文本，使用 Redis 去重，下载媒体文件，把结构化数据写入 `truth_posts`，可选发送 Telegram 通知，然后通过 intake bridge 转成 `SourceReviewItem`。后续仍进入已有的 source review queue，由自动审核/人工复核后再进入 evidence、brief、video 和 platform package 流程。
 
 ## 注意事项
 

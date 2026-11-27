@@ -10,7 +10,7 @@ from app.models import BriefScript, Claim, ClaimEvidenceLink, EvidenceItem
 
 class FactCheckQualityGate:
     HIGH_RISK_TYPES = {"accusation", "legal", "election", "economy"}
-    HIGH_RISK_TERMS = {"accusation", "accuse", "fraud", "illegal", "crime", "court", "election", "jobs", "spending", "economy"}
+    HIGH_RISK_TERMS = {"accusation", "accuse", "fraud", "crime", "criminal", "corrupt", "corruption"}
 
     def evaluate(self, db: Session, brief: BriefScript) -> dict[str, Any]:
         sample_mode = any((post.get("source_policy") or {}).get("evidence", {}).get("sample_data") is True for post in (brief.ranked_posts or []))

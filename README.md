@@ -1,8 +1,10 @@
 # Daily Truth Brief
 
-Daily Truth Brief is a compliant material-package and preview-video generator for neutral Chinese short-video briefs about public political social-media signals. It is not a reposting account, political propaganda tool, campaign persuasion tool, or automated publishing system.
+Daily Truth Brief is a compliant material-package and video generator for neutral Chinese short-video briefs about public political social-media signals. It includes an optional, manually confirmed Bilibili submission adapter; the daily automation never uploads automatically.
 
 Phase 2.8 adds a near-fully automated internal daily run that reads allowlisted feed JSON, fills review queues, suggests evidence, and can produce local/test preview video and platform packages while keeping final publishing manual. The system still does not auto-publish, scrape Truth Social, perform unbounded web crawling, clone voices, generate lip-sync video, create fake screenshots, or use unauthorized news images.
+
+For the mature daily production workflow and the planned publish-adapter design, see [docs/trumpplus_mature_daily_workflow.md](/Users/ruopeng/Projects/TrumpPlus/docs/trumpplus_mature_daily_workflow.md).
 
 ## Compliance Boundaries
 
@@ -14,8 +16,8 @@ Phase 2.8 adds a near-fully automated internal daily run that reads allowlisted 
 - No fake Truth Social screenshots or misleading social-media screenshot layouts.
 - No unauthorized news photos.
 - Visual assets must be self-made information cards and labeled `信息整理卡 / AI 生成示意图`.
-- No automatic publishing. Human approval remains required before render/export workflows.
-- No platform publishing API integration. Platform packages are manual pre-publish materials only.
+- No automatic publishing. Human approval remains required before render/export and upload workflows.
+- Bilibili submission is disabled by default and requires an admin API call, a passing QA gate, configured credentials, and an exact confirmation phrase.
 - Every package keeps source references and safety review output.
 
 This project organizes public information for neutral analysis. It does not ask audiences to support or oppose a candidate, party, policy action, or voting behavior.
@@ -45,6 +47,7 @@ curl -X POST http://localhost:8015/briefs/1/tts/generate -H "Content-Type: appli
 curl -X POST http://localhost:8015/briefs/1/render-package
 curl -X POST http://localhost:8015/briefs/1/final-video
 curl -X POST http://localhost:8015/briefs/1/platform-package
+curl "http://localhost:8015/briefs/1/bilibili-publish/preview?tid=17"
 curl -OJ http://localhost:8015/briefs/1/final-video/download
 curl -OJ http://localhost:8015/briefs/1/platform-package/download
 python -m app.jobs.production_daily_run --dry-run
@@ -209,11 +212,23 @@ Missing video or audio streams block the package. Duration or aspect-ratio misma
 
 Generated copy is intentionally informational and neutral. It does not ask viewers to support or oppose any candidate, party, political action, or voting behavior.
 
-### Manual Publish Only
+### Controlled Bilibili Submission
 
-This project does not integrate with Bilibili, Xiaohongshu, Douyin, YouTube, or any other platform publishing API. Political-content posting must remain a separate human decision after source review, safety review, video QA, copy compliance review, and platform policy review.
+The daily job only generates the video and platform package. Bilibili submission is a separate admin-only action after source review, safety review, subtitle/video QA, copy compliance review, and platform policy review. The endpoint wraps the `biliup` CLI and does not embed credentials or Bilibili's private request-signing logic in this repository.
 
-The system avoids automatic publishing because platform rules and political-content rules are context-sensitive, can change quickly, and require editorial judgment. Keeping this as a package generator prevents accidental political amplification and preserves human accountability.
+Install `biliup`, log in to a credential file stored outside the repository, then set `TRUMPPLUS_BILIBILI_UPLOAD_ENABLED=true`, `TRUMPPLUS_BILIBILI_COOKIE_FILE`, and `TRUMPPLUS_BILIBILI_TID`. Inspect the gate before submitting:
+
+```bash
+biliup --user-cookie /secure/path/bilibili-cookies.json login
+curl "http://localhost:8015/briefs/1/bilibili-publish/preview?tid=17" \
+  -H "X-User-Name: publisher" -H "X-User-Role: admin"
+curl -X POST "http://localhost:8015/briefs/1/bilibili-publish" \
+  -H "Content-Type: application/json" \
+  -H "X-User-Name: publisher" -H "X-User-Role: admin" \
+  -d '{"confirmation":"PUBLISH_TO_BILIBILI","reviewer_note":"video, cover, subtitles and sources checked","tid":17}'
+```
+
+Successful and failed attempts are audited and stored in `platform_publish_attempts`; the sanitized uploader result is also written beside the publish package. A successful result blocks accidental duplicate submission.
 
 ## Phase 1.5 Source Review Workflow
 
@@ -1425,7 +1440,7 @@ They check:
 - long narration sentences;
 - AI-like filler and sensational wording;
 - unsupported/unclear claims written as fact;
-- 45-90 second spoken length;
+- Bilibili-oriented spoken length under 3 minutes;
 - subtitle length, duration, density, and empty subtitle lines;
 - PNG card existence and resolution;
 - AI/information-card labels, Daily Truth Brief project presence, source numbers, and sources card.
@@ -1650,7 +1665,217 @@ Daily run reports also include `feed_filter_report`, so editors can see whether 
 
 ### Why Boundaries Remain
 
-The daily run is an internal production accelerator, not a publishing robot or scraper. Direct Truth Social scraping, login-wall bypass, large text mirrors, automated platform posting, political voice imitation, lip sync, fake screenshots, and unauthorized news images remain prohibited.
+The daily run is an internal production accelerator, not a publishing robot or scraper. Direct Truth Social scraping, login-wall bypass, large text mirrors, automated platform posting, political voice imitation, lip sync, fake screenshots, and unauthorized news images remain prohibited. The separate Bilibili endpoint is human-triggered and is never called by this scheduler.
+
+## Phase 2.9: Video Template Polish
+
+Phase 2.9 improves the local preview video template for review-quality samples. It does not add automatic publishing, platform publishing APIs, direct Truth Social scraping, voice imitation, lip sync, or fake screenshots.
+
+The template no longer repeats long source/compliance text in the lower-right corner of every main card. Those labels made the preview feel like a watermarked internal proof instead of a publishable sample. Source and compliance information are still retained, but moved to durable review surfaces:
+
+- the final sources/compliance card in the video;
+- `platform_package` descriptions and source disclosure files;
+- `sources.json`, `safety_review.json`, `trace_manifest.json`, and README artifacts.
+
+`app/config/video_template.yaml` controls this behavior:
+
+```yaml
+show_corner_compliance_label: false
+show_corner_source_label: false
+show_source_on_final_card: true
+show_compliance_on_final_card: true
+```
+
+Burned subtitles are generated from `script_segments` / narration text and written to `subtitles.srt` and `subtitles.json`. The renderer burns the SRT into `final_video.mp4` with centered Chinese subtitles, white text, black outline, and a safe bottom margin so platform UI is less likely to cover the text. Subtitles are short Chinese spoken chunks, normally one or two lines, and `subtitles.json` records timing plus `source_segment`.
+
+The final card keeps the compliance boundary visible:
+
+- public information summary with AI-assisted analysis;
+- not a real news screenshot;
+- human reviewed;
+- source IDs such as `S1 / S2 / S3`;
+- full sources available in the platform package and `sources.json`.
+
+The system remains manual-publish-only. The daily run page and generated package still have no publish button.
+
+## Phase 3: TrumpPlus Daily Automation
+
+Phase 3 turns the current manual local workflow into a server-friendly daily automation loop. It does not upload to Bilibili, Douyin, Xiaohongshu, YouTube, or any other platform; Bilibili submission remains a separate admin-confirmed API action.
+
+Main entrypoint:
+
+```bash
+python -m app.jobs.trumpplus_automation
+```
+
+Default schedule, in `Asia/Shanghai`, targets a Bilibili-friendly morning review window:
+
+- 07:00: fetch new Truth Social monitor items once, download media, save to SQLite, inject into `source_review_items`;
+- 07:01: send cutoff notice;
+- 07:05: auto-review `truth_fetcher` queue items;
+- 07:30: generate the daily brief, final video, and platform package from already promoted Truth Social posts;
+- 07:45: send a Telegram review reminder with the latest video/package paths.
+
+This lets the server prepare a publish-ready review package before domestic viewers begin their morning news scroll. Upload remains human-triggered: the automation stops at video/package generation and notification.
+
+Auto-review is intentionally narrow:
+
+- rejects mock IDs `mock-1/mock-2/mock-3`;
+- rejects empty-text items;
+- rejects obvious pure repost placeholders;
+- approves and promotes real non-empty `truth_fetcher` items to `Post` and `EvidenceItem`;
+- never publishes.
+
+Automation environment variables:
+
+```text
+TRUMPPLUS_AUTOMATION_ENABLED=true
+TRUMPPLUS_AUTOMATION_TIMEZONE=Asia/Shanghai
+TRUMPPLUS_COLLECT_HOUR=7
+TRUMPPLUS_COLLECT_MINUTE=0
+TRUMPPLUS_CUTOFF_HOUR=7
+TRUMPPLUS_CUTOFF_MINUTE=1
+TRUMPPLUS_AUTO_REVIEW_HOUR=7
+TRUMPPLUS_AUTO_REVIEW_MINUTE=5
+TRUMPPLUS_VIDEO_HOUR=7
+TRUMPPLUS_VIDEO_MINUTE=30
+TRUMPPLUS_REVIEW_HOUR=7
+TRUMPPLUS_REVIEW_MINUTE=45
+TRUMPPLUS_DAILY_RUN_MODE=local-auto
+TRUMPPLUS_TTS_PROVIDER=edge_tts
+TRUMPPLUS_TTS_VOICE=neutral_zh_male
+```
+
+One-shot local/server smoke test:
+
+```bash
+scripts/trumpplus_daily_once.sh
+```
+
+Equivalent Python command:
+
+```bash
+python -m app.jobs.trumpplus_automation --run-once daily
+```
+
+To inspect the resolved schedule without starting the long-running scheduler:
+
+```bash
+python -m app.jobs.trumpplus_automation --print-schedule
+```
+
+### Web Pipeline Console
+
+The automation is also exposed as a small FastAPI/Jinja web console:
+
+```text
+/trumpplus/automation
+```
+
+The page makes the end-to-end program visible as four stages:
+
+- `collect`: fetch configured public Truth monitor items, store them in local SQLite, and inject them into `source_review_items`;
+- `review`: run the narrow local/test `truth_fetcher` auto-review that rejects mock/empty items and promotes real non-empty items;
+- `video`: build the daily topic, brief, render package, `final_video.mp4`, and platform package;
+- `manual_publish`: show the human publish decision boundary.
+
+Machine-readable status is available at:
+
+```text
+/trumpplus/automation/status
+```
+
+Admins can manually trigger foreground recovery runs from the page, or via:
+
+```bash
+curl -X POST http://localhost:8000/trumpplus/automation/run \
+  -H 'Content-Type: application/json' \
+  -H 'X-User-Name: admin' \
+  -H 'X-User-Role: admin' \
+  -d '{"kind":"daily"}'
+```
+
+Allowed `kind` values are `collect`, `review`, `video`, and `daily`. This endpoint runs the same `python -m app.jobs.trumpplus_automation --run-once ...` workflow used by server automation; it never invokes the separate Bilibili publishing endpoint.
+
+`daily_run_orchestrator` now supports `--feed-mode none`, which means the daily video is built from existing promoted posts instead of ingesting a JSON/remote feed:
+
+```bash
+RENDER_TTS_PROVIDER=edge_tts TRUMPPLUS_TTS_VOICE=neutral_zh_male \
+python -m app.jobs.daily_run_orchestrator --date today --mode local-auto --feed-mode none
+```
+
+Docker deployment:
+
+```bash
+cp .env.example .env
+# Fill TELEGRAM_TOKEN / TELEGRAM_CHAT_ID / DEFAULT_WORKSPACE_ID / HTTP_PROXY as needed.
+docker compose up --build -d
+```
+
+`docker-compose.yml` starts `db`, `redis`, `api`, and `automation`. The automation service runs `python -m app.jobs.trumpplus_automation`.
+
+Systemd deployment without Docker:
+
+```bash
+sudo cp deploy/trumpplus-automation.service /etc/systemd/system/trumpplus-automation.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now trumpplus-automation
+```
+
+Adjust `WorkingDirectory`, `EnvironmentFile`, and `ExecStart` in the service file if your Ubuntu checkout path is not `/opt/TrumpPlus`.
+
+### Fixed subtitle/audio synchronization mode
+
+Production video rendering uses one timing authority: measured speech audio. The project must never stretch or compress subtitle timing to match a planned script duration.
+
+For the daily Edge TTS workflow, `FFMpegRenderer` synthesizes every narration segment separately, records Edge `WordBoundary` events, measures each segment audio file, and writes `speech_alignment.json`. The same measured segment timeline drives:
+
+- `subtitles.srt` and `subtitles.json`;
+- `narration_segments.json`;
+- `scene_timeline.json`;
+- the image concat durations and final MP4 duration.
+
+Still-image scenes are converted to constant 30fps before the subtitle filter runs. This ordering is required: applying subtitles to sparse still frames and adding frames afterward can silently produce a video with no visible subtitles.
+
+Every final render writes `subtitle_audio_sync_report.json`. Edge production renders are blocked unless all of the following pass:
+
+- segmented word-boundary alignment is present;
+- scene, subtitle, audio, and final-video durations stay within the configured tolerance;
+- subtitle timestamps are monotonic and do not exceed the audio;
+- sampled early, middle, and late frames visibly contain the burned subtitle overlay.
+
+The fixed project settings live in `app/config/video_template.yaml`:
+
+```yaml
+timing_mode: speech_boundary_locked
+tts_rate: "+15%"
+subtitle_audio_sync_tolerance_seconds: 0.2
+require_word_boundaries_for_edge_tts: true
+```
+
+`local_stub` remains a non-production preview path and is labeled `preview_only` because it has no spoken word boundaries. The daily automation already forces `RENDER_TTS_PROVIDER=edge` and `TRUMPPLUS_TTS_PROVIDER=edge_tts`.
+
+### Voice Boundary
+
+The automation can use `neutral_zh_male` for a firmer male-news-narrator feel. It cannot use Trump’s real voice, a Trump clone, or a political-figure impersonation voice. The TTS policy still blocks names and intents such as `trump`, `donald_trump`, `clone`, `impersonation`, `mimic`, and `imitation`.
+
+### Manual Publish Archive
+
+Every generated platform package is mirrored into a date-named manual publish folder:
+
+```text
+exports/published/YYYY-MM-DD/
+```
+
+Each folder contains the final video, large-text Bilibili cover, 4:3 homepage recommendation cover, script, subtitles, one `bilibili_upload_info.txt` with all human Bilibili upload fields, source disclosure, QA report, render report, and trace metadata. The folder is the canonical handoff for the separately confirmed Bilibili upload endpoint. The machine-readable `bilibili.json` remains for the optional admin-confirmed upload adapter.
+
+The archive cover follows the Bilibili thumbnail pattern used by the channel: large high-contrast Chinese headline, visible date, fixed `特朗普日更` column label, and a consistent Trump editorial portrait background. The title and cover must both include the same date and the same main topic.
+
+Generated episodes, downloaded media, databases, and logs are runtime data and are not committed. To return a development checkout to a clean content state while preserving fixtures and source assets:
+
+```bash
+bash scripts/reset_runtime_data.sh
+```
 
 ## Remotion Stub
 

@@ -36,7 +36,7 @@ class LocalStubTTSProvider(TTSProvider):
         TTSPolicy().validate_voice_name(voice)
 
     def _estimate_duration(self, text: str) -> float:
-        # Short-video target: keep local stub audio in the 45-90 second range.
+        # Short-video target: keep local stub audio under the 3-minute Bilibili sample range.
         estimated = max(45.0, min(90.0, len(text.replace("\n", "")) / 4.5))
         return round(estimated, 2)
 

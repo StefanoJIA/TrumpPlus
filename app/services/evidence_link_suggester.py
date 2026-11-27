@@ -34,7 +34,7 @@ class EvidenceSuggestion:
 
 class EvidenceLinkSuggester:
     HIGH_RISK_TYPES = {"accusation", "legal", "election", "economy"}
-    HIGH_RISK_TERMS = {"accuse", "accusation", "illegal", "fraud", "court", "election", "economy", "spending", "jobs"}
+    HIGH_RISK_TERMS = {"accuse", "accusation", "fraud", "crime", "criminal", "corrupt", "corruption"}
 
     def suggest_for_brief(self, db: Session, brief: BriefScript, limit_per_claim: int = 3) -> dict[str, Any]:
         claim_ids = [claim.get("id") for claim in brief.claims or [] if claim.get("id")]

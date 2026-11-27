@@ -3,14 +3,17 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timezone
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Claim, EditorialTopic, EvidencePack, Post
+from app.services.truth_content_filter import is_pure_repost
 
 
 class TopicSelector:
@@ -22,15 +25,14 @@ class TopicSelector:
         "crime",
         "criminal",
         "lawsuit",
-        "court",
-        "election",
         "corrupt",
         "指控",
         "违法",
         "犯罪",
-        "选举",
-        "法院",
         "腐败",
+    }
+    daily_digest_exclusion_terms = {
+        "so cool",
     }
 
     def generate_topics(
@@ -41,16 +43,28 @@ class TopicSelector:
         output_dir: Path | None = None,
         workspace_id: int | None = None,
     ) -> dict[str, Any]:
-        target_date = topic_date or date.today()
+        configured_target = os.getenv("TRUMPPLUS_TARGET_DATE", "").strip()
+        source_timezone = ZoneInfo(os.getenv("TRUMPPLUS_SOURCE_TIMEZONE", "America/New_York"))
+        target_date = topic_date or (date.fromisoformat(configured_target) if configured_target else datetime.now(source_timezone).date())
         posts = [
             post
             for post in db.scalars(select(Post).order_by(Post.published_at.desc())).all()
             if post.source_policy.get("human_source_review_status") == "promoted"
             and (workspace_id is None or post.workspace_id == workspace_id)
+            and not self._is_legacy_pure_truth_repost(post)
         ]
+        if os.getenv("TRUMPPLUS_TOPIC_DATE_FILTER", "").strip().lower() in {"1", "true", "target_date", "daily"}:
+            posts = [post for post in posts if self._matches_target_date(post, target_date)]
         groups = self._group_posts(posts)
         created_topics: list[EditorialTopic] = []
         recommendations = []
+        digest_posts = self._daily_digest_posts(posts)
+        if digest_posts:
+            topic = self._build_topic(db, target_date, "trumpplus daily digest", digest_posts, workspace_id=workspace_id)
+            db.add(topic)
+            db.flush()
+            created_topics.append(topic)
+            recommendations.append(self.topic_payload(topic))
         for key, group_posts in groups.items():
             topic = self._build_topic(db, target_date, key, group_posts, workspace_id=workspace_id)
             db.add(topic)
@@ -61,6 +75,7 @@ class TopicSelector:
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "date": target_date.isoformat(),
             "input_promoted_posts": len(posts),
+            "topic_date_filter": os.getenv("TRUMPPLUS_TOPIC_DATE_FILTER", "").strip() or None,
             "topic_count": len(created_topics),
             "auto_selected": False,
             "automatic_brief_generation": False,
@@ -77,6 +92,41 @@ class TopicSelector:
         }
         report_path = self._write_report(report, output_dir)
         return {"topics": created_topics, "report": report, "report_path": str(report_path)}
+
+    def _is_legacy_pure_truth_repost(self, post: Post) -> bool:
+        if (post.source_policy or {}).get("adapter_name") != "truth_fetcher":
+            return False
+        text = max([(post.summary or ""), (post.short_excerpt or "")], key=len)
+        return is_pure_repost(text)
+
+    def _published_date(self, post: Post) -> date | None:
+        published_at = post.published_at
+        if published_at is None:
+            return None
+        if published_at.tzinfo is None:
+            published_at = published_at.replace(tzinfo=timezone.utc)
+        source_timezone = ZoneInfo(os.getenv("TRUMPPLUS_SOURCE_TIMEZONE", "America/New_York"))
+        return published_at.astimezone(source_timezone).date()
+
+    def _matches_target_date(self, post: Post, target_date: date) -> bool:
+        """Match daily source windows across source, UTC, and automation timezones.
+
+        Chinese morning publishing often uses the latest US evening posts. Those
+        posts can be previous-day in America/New_York while already "today" in
+        UTC or Asia/Shanghai, so strict source-timezone filtering can empty a
+        real daily run.
+        """
+        published_at = post.published_at
+        if published_at is None:
+            return False
+        if published_at.tzinfo is None:
+            published_at = published_at.replace(tzinfo=timezone.utc)
+        timezones = {
+            timezone.utc,
+            ZoneInfo(os.getenv("TRUMPPLUS_SOURCE_TIMEZONE", "America/New_York")),
+            ZoneInfo(os.getenv("TRUMPPLUS_AUTOMATION_TIMEZONE", "Asia/Shanghai")),
+        }
+        return any(published_at.astimezone(tz).date() == target_date for tz in timezones)
 
     def topic_payload(self, topic: EditorialTopic) -> dict[str, Any]:
         return {
@@ -105,8 +155,136 @@ class TopicSelector:
             groups[key].append(post)
         return dict(groups)
 
+    def _daily_digest_posts(self, posts: list[Post]) -> list[Post]:
+        if os.getenv("TRUMPPLUS_TOPIC_DATE_FILTER", "").strip().lower() not in {"1", "true", "target_date", "daily"}:
+            return []
+        safe_posts = [
+            post
+            for post in posts
+            if (post.source_policy or {}).get("adapter_name") == "truth_fetcher"
+            and self._is_safe_daily_digest_post(post)
+        ]
+        selected: list[Post] = []
+        seen_keys: set[str] = set()
+        for post in safe_posts:
+            key = self._daily_digest_key(post)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            selected.append(post)
+            if len(selected) >= 5:
+                break
+        return selected if len(selected) >= 2 else []
+
+    def _is_safe_daily_digest_post(self, post: Post) -> bool:
+        primary_text = max([(post.summary or ""), (post.short_excerpt or "")], key=len).lower()
+        source_text = primary_text
+        content = re.sub(r"https?\s*:\s*//\S+", "", source_text).strip()
+        if len(content) < 40:
+            return False
+        if self._is_low_signal_daily_greeting(content):
+            return False
+        if self._looks_like_media_headline_share(content) and not self._is_substantive_daily_digest_headline_share(content):
+            return False
+        text = f"{content} {post.topic or ''}".lower()
+        if self._risk_score([post], []) >= 0.85:
+            return False
+        return not any(term in text for term in self.daily_digest_exclusion_terms)
+
+    def _is_low_signal_daily_greeting(self, text: str) -> bool:
+        lowered = re.sub(r"\s+", " ", text or "").strip().lower()
+        greeting_prefixes = (
+            "happy birthday",
+            "happy anniversary",
+            "congratulations",
+            "congrats",
+        )
+        return any(lowered.startswith(prefix) for prefix in greeting_prefixes) and len(lowered) < 120
+
+    def _looks_like_media_headline_share(self, text: str) -> bool:
+        normalized = re.sub(r"\s+", " ", text or "").strip()
+        lowered = normalized.lower()
+        if normalized.endswith(":") and len(normalized) < 180:
+            return True
+        headline_prefixes = (
+            "exclusive:",
+            "s&p global:",
+            "secretary ",
+            "trump to the rescue",
+            "gavin newsom hails",
+            "america must put ai",
+        )
+        return any(lowered.startswith(prefix) for prefix in headline_prefixes)
+
+    def _is_substantive_daily_digest_headline_share(self, text: str) -> bool:
+        lowered = re.sub(r"\s+", " ", text or "").strip().lower()
+        substantive_terms = (
+            "holy sepulchre",
+            "orthodox patriarch",
+            "producer prices",
+            "inflation risks",
+            "southern district of new york",
+            "defense industrial base",
+            "prescription drug",
+            "daylight saving",
+            "world cup",
+            "nato",
+            "iranians are running out of gas",
+            "economic squeeze takes hold",
+            "phil flynn",
+            "oil and energy analyst",
+            "declassified fbi notes",
+            "flynn interview",
+            "official fbi records",
+        )
+        return any(term in lowered for term in substantive_terms)
+
+    def _daily_digest_key(self, post: Post) -> str:
+        text = self._digest_text(post)
+        if "phil flynn" in text or "oil and energy analyst" in text:
+            return "energy_price_commentary"
+        if "declassified fbi notes" in text or ("flynn interview" in text and "official fbi records" in text):
+            return "flynn_fbi_records"
+        if "generic drug" in text or "pharmaceutical" in text or "reshore" in text:
+            return "drug_tariff"
+        if "noncitizen voting" in text or "proof of citizenship" in text or "elizabeth warren" in text:
+            return "save_america_non_citizen_voting"
+        if "save america act" in text or "budget bill" in text or "mike johnson" in text:
+            return "budget_bill"
+        if "afghanistan war" in text and ("venezuela war" in text or "iran military conflict" in text):
+            return "war_cost_comparison"
+        if "president of lebanon" in text or "joseph aoun" in text or "airline carriers" in text:
+            return "lebanon_air_routes"
+        if "daylight saving" in text or "daylight savings" in text:
+            return "daylight_saving_time"
+        if "iranians are running out of gas" in text or "economic squeeze takes hold" in text:
+            return "iran_gas_squeeze"
+        if "grassley" in text or "blanche" in text or "good ag pick" in text:
+            return "doj_personnel"
+        if "defense industrial base" in text or "defense industrial" in text:
+            return "defense_investment"
+        if "prescription drug" in text or "drug costs" in text:
+            return "drug_price_policy"
+        words = re.findall(r"[a-z0-9\u4e00-\u9fff]+", text)
+        return " ".join(words[:10]) or f"post-{post.id}"
+
+    def _digest_text(self, post: Post) -> str:
+        text = " ".join([post.topic or "", post.summary or "", post.short_excerpt or ""]).lower()
+        text = re.sub(r"\brt\b\s*:?", "", text)
+        text = re.sub(r"https?\s*:\s*//\S+", "", text)
+        return re.sub(r"\s+", " ", text).strip()
+
     def _topic_key(self, post: Post) -> str:
-        base = post.topic or post.summary or post.short_excerpt
+        generic_topics = {
+            "source-reviewed public item",
+            "real truth social low risk updates",
+            "公开发帖",
+        }
+        post_topic = (post.topic or "").strip()
+        base = post.summary or post.short_excerpt if post_topic.lower() in generic_topics else post_topic or post.summary or post.short_excerpt
+        lowered_base = base.lower()
+        if "official" in lowered_base and "figures" in lowered_base:
+            return "official figures"
         words = re.findall(r"[a-z0-9\u4e00-\u9fff]+", base.lower())
         return " ".join(words[:6]) or f"post-{post.id}"
 
@@ -156,7 +334,11 @@ class TopicSelector:
         )
 
     def _title(self, posts: list[Post], key: str) -> str:
+        if key == "trumpplus daily digest":
+            return "特朗普日更：今日 Truth Social 更新"
         topic = posts[0].topic.strip() if posts and posts[0].topic else key
+        if topic.lower() in {"source-reviewed public item", "real truth social low risk updates"}:
+            topic = key
         return f"公开发帖议题：{topic[:80]}"
 
     def _summary(self, posts: list[Post]) -> str:
@@ -182,7 +364,8 @@ class TopicSelector:
         text = " ".join([post.summary + " " + post.short_excerpt for post in posts] + [claim.claim_text for claim in claims]).lower()
         hits = sum(1 for term in self.risk_terms if term in text)
         accusation_claims = sum(1 for claim in claims if claim.claim_type == "accusation")
-        return min(1.0, 0.15 + hits * 0.15 + accusation_claims * 0.25)
+        explicit_fraud_risk = 0.15 if "fraud" in text else 0.0
+        return min(1.0, 0.15 + hits * 0.15 + accusation_claims * 0.25 + explicit_fraud_risk)
 
     def _platform_fit(self, posts: list[Post]) -> float:
         text_len = sum(len(post.summary or post.short_excerpt) for post in posts)

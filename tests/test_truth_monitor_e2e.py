@@ -57,6 +57,32 @@ async def test_fetch_returns_standard_fields(monkeypatch: pytest.MonkeyPatch) ->
     assert posts[0]["media_urls"] == ["https://cdn.example/img.jpg"]
 
 
+def test_archive_metadata_enrichment_preserves_primary_content() -> None:
+    primary = [
+        {
+            "id": "123",
+            "url": "https://truthsocial.com/@realDonaldTrump/123",
+            "text": "Primary account endpoint text",
+            "media_urls": ["https://cdn.example/primary.jpg"],
+        }
+    ]
+    archived = [
+        {
+            "id": "123",
+            "url": "https://truthsocial.com/@realDonaldTrump/123",
+            "archive_url": "https://trumpstruth.org/statuses/456",
+            "text": "Archive text",
+            "media_urls": [],
+        }
+    ]
+
+    enriched = truth_fetcher._merge_archive_metadata(primary, archived)
+
+    assert enriched[0]["archive_url"] == "https://trumpstruth.org/statuses/456"
+    assert enriched[0]["text"] == "Primary account endpoint text"
+    assert enriched[0]["media_urls"] == ["https://cdn.example/primary.jpg"]
+
+
 @pytest.mark.asyncio
 async def test_dedup_filters_seen_posts(monkeypatch: pytest.MonkeyPatch) -> None:
     """filter_new removes posts whose IDs are already in Redis."""

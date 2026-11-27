@@ -1,23 +1,56 @@
-aspect_ratio: "9:16"
+aspect_ratio: "16:9"
 resolution:
-  width: 1080
-  height: 1920
-target_duration_seconds: 60
+  width: 1920
+  height: 1080
+target_duration_seconds: 150
+minimum_duration_seconds: 90
+maximum_duration_seconds: 180
+episodes_per_day: 1
+source_media_minimum: 0
+source_media_maximum: 4
+source_media_fit: "full_bleed_cover"
 card_durations:
   cover: 8
   topic: 14
   fact_check: 14
   timeline: 12
   sources: 12
-subtitle_max_chars: 18
+subtitle_max_chars: 14
+timing_mode: "speech_boundary_locked"
+tts_rate: "+15%"
+subtitle_audio_sync_tolerance_seconds: 0.2
+require_word_boundaries_for_edge_tts: true
 title_card_style:
-  project_name: "Daily Truth Brief"
-  hierarchy: "project_name, headline, source_numbers, compliance_label"
-  background: "light information-card style"
+  project_name: "Trump Plus"
+  hierarchy: "brand_label, hot_title, source_numbers, compliance_label"
+  background: "dark news-explainer style"
+cover_style:
+  use_ai_trump_portrait: true
+  asset_dir: "app/assets/trump_plus/covers"
+  default_mood: "stern"
+  disclosure: "AI news illustration, not a real photo or screenshot"
 source_card_style:
   show_source_urls: true
   max_sources: 6
-  footer: "Keep links in final description."
+  footer: "保留来源链接，人工审核后使用。"
 show_ai_label: true
 show_manual_review_label: true
 show_source_numbers: true
+show_corner_compliance_label: false
+show_corner_source_label: false
+show_corner_brand_logo: true
+corner_brand_logo_path: "app/assets/branding/tp_plus_corner.png"
+corner_brand_logo_position: "top_right"
+corner_brand_logo_width: 210
+corner_brand_logo_margin_x: 46
+corner_brand_logo_margin_y: 34
+show_source_on_final_card: true
+show_compliance_on_final_card: true
+show_lower_caption_text: false
+subtitle_style:
+  renderer: "subtitles"
+  font_size: 16
+  margin_v: 58
+  max_lines: 2
+  outline: 2
+  background: "semi_transparent_black"

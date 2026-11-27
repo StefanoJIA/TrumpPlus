@@ -17,7 +17,7 @@
   "properties": {
     "brief_id": {"type": "integer"},
     "title": {"type": "string"},
-    "duration_target_seconds": {"type": "integer", "minimum": 45, "maximum": 90},
+    "duration_target_seconds": {"type": "integer", "minimum": 45, "maximum": 180},
     "aspect_ratio": {"type": "string", "enum": ["9:16", "16:9", "1:1"]},
     "script_segments": {
       "type": "array",
@@ -63,4 +63,3 @@
     "output_files": {"type": "object"}
   }
 }
-

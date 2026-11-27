@@ -43,14 +43,32 @@ class VisualTemplateQA:
         safety_labels = " ".join(manifest.get("safety_labels") or [])
         source_cards = manifest.get("source_cards") or []
         output_files = manifest.get("output_files") or {}
+        template_settings = manifest.get("template_settings") or template_config
+        visual_cards = manifest.get("visual_cards") or []
         contains_project_name = (render_path / "cover.png").exists()
         contains_ai_label = bool(safety_labels) or template_config.get("show_ai_label") is True
         contains_source_numbers = bool(source_cards) if template_config.get("show_source_numbers", True) else True
         has_sources_card = bool(output_files.get("sources_card")) and (render_path / output_files.get("sources_card")).exists()
+        main_cards_with_corner_label = [
+            card.get("image_path")
+            for card in visual_cards
+            if not card.get("is_sources_card") and card.get("corner_label_text")
+        ]
+        sources_card = next((card for card in visual_cards if card.get("is_sources_card")), {})
+        source_on_final_card = bool(sources_card.get("contains_source_summary"))
+        compliance_on_final_card = bool(sources_card.get("contains_compliance_summary"))
         if template_config.get("show_ai_label", True) and not contains_ai_label:
             blockers.append("AI/information-card label is missing from manifest.")
         if template_config.get("show_source_numbers", True) and not contains_source_numbers:
             warnings.append("Source numbers are missing from manifest source cards.")
+        if template_settings.get("show_corner_compliance_label") is False and main_cards_with_corner_label:
+            blockers.append(f"Main cards contain unwanted corner labels: {', '.join(main_cards_with_corner_label)}")
+        if template_settings.get("show_corner_source_label") is False and main_cards_with_corner_label:
+            blockers.append(f"Main cards contain unwanted source corner labels: {', '.join(main_cards_with_corner_label)}")
+        if template_settings.get("show_source_on_final_card", True) and not source_on_final_card:
+            blockers.append("Sources summary is missing from final sources card metadata.")
+        if template_settings.get("show_compliance_on_final_card", True) and not compliance_on_final_card:
+            blockers.append("Compliance summary is missing from final sources card metadata.")
         if not has_sources_card:
             blockers.append("Sources card is missing.")
         report = {
@@ -61,6 +79,9 @@ class VisualTemplateQA:
             "contains_project_name": contains_project_name,
             "contains_ai_label": contains_ai_label,
             "contains_source_numbers": contains_source_numbers,
+            "main_cards_with_corner_label": main_cards_with_corner_label,
+            "source_on_final_card": source_on_final_card,
+            "compliance_on_final_card": compliance_on_final_card,
             "warnings": warnings,
             "blocking_errors": blockers,
         }

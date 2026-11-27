@@ -1,0 +1,11 @@
+[Unit]
+Description=Run TrumpPlus daily workflow at 19:00 America/New_York
+
+[Timer]
+OnCalendar=*-*-* 19:00:00 America/New_York
+Persistent=true
+RandomizedDelaySec=120
+Unit=trumpplus-daily.service
+
+[Install]
+WantedBy=timers.target

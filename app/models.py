@@ -461,3 +461,26 @@ class PlatformPackage(Base):
 
     brief_script: Mapped[BriefScript] = relationship(back_populates="platform_packages")
     final_video: Mapped[FinalVideo] = relationship()
+
+
+class PlatformPublishAttempt(Base):
+    __tablename__ = "platform_publish_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    workspace_id: Mapped[int | None] = mapped_column(ForeignKey("workspaces.id"))
+    brief_id: Mapped[int] = mapped_column(ForeignKey("brief_scripts.id"), nullable=False)
+    platform_package_id: Mapped[int] = mapped_column(ForeignKey("platform_packages.id"), nullable=False)
+    platform: Mapped[str] = mapped_column(String(40), nullable=False, default="bilibili")
+    provider: Mapped[str] = mapped_column(String(80), nullable=False, default="biliup_cli")
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="pending")
+    external_id: Mapped[str | None] = mapped_column(String(120))
+    external_url: Mapped[str | None] = mapped_column(String(1000))
+    request_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    response_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    requested_by: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    brief_script: Mapped[BriefScript] = relationship()
+    platform_package: Mapped[PlatformPackage] = relationship()

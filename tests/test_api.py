@@ -13,16 +13,24 @@ from zipfile import ZipFile
 from jsonschema import validate
 from PIL import Image
 
+from app.renderers.ffmpeg_renderer import FFMpegRenderer
 from app.services.compliance_copy_checker import ComplianceCopyChecker
 from app.services.auto_topic_selector import AutoTopicSelector
+from app.services.card_renderer import CardRenderer
 from app.services.daily_run_index import DailyRunIndexService
 from app.services.editorial_qa_reporter import EditorialQAReporter
 from app.services.evidence_link_suggester import EvidenceLinkSuggester
 from app.services.feed_readiness_validator import FeedReadinessValidator
+from app.services.platform_copy_generator import PlatformCopyGenerator
+from app.services.platform_package_builder import PlatformPackageBuilder
+from app.services.published_output_organizer import PublishedOutputOrganizer
 from app.services.script_writer import ScriptWriter
 from app.services.script_readability_qa import ScriptReadabilityQA
 from app.services.safety_checker import SafetyChecker
 from app.services.subtitle_timing_qa import SubtitleTimingQA
+from app.services.subtitle_generator import SubtitleGenerator
+from app.services.trump_plus_style import TrumpPlusStyleGuide
+from app.services.topic_selector import TopicSelector
 from app.services.source_policy import SourcePolicy
 from app.services.visual_template_qa import VisualTemplateQA
 from app.services.video_qa_analyzer import VideoQAAnalyzer
@@ -32,12 +40,13 @@ from app.jobs.cleanup_exports import cleanup
 from app.jobs import production_daily_run
 from app.db import get_db
 from app.main import app
-from app.models import ApprovalRecord, AuditLog, Base, BriefScript, Claim, ClaimEvidenceLink, EditorialTopic, EvidenceItem, EvidencePack, Post, RenderPackage, Source, Workspace
+from app.models import ApprovalRecord, AuditLog, Base, BriefScript, Claim, ClaimEvidenceLink, EditorialTopic, EvidenceItem, EvidencePack, Post, RenderPackage, Source, SourceReviewItem, Workspace
 from app.core.environment import load_environment
 from app.services.blocking_reason_aggregator import BlockingReasonAggregator
 from app.services.evidence_query_builder import EvidenceQueryBuilder
 from app.services.production_policy import ProductionPolicy
 from app.services.tts_policy import TTSPolicy
+from app.services.truth_review_automation import _decision_for_item
 from app.services.voice_qa import VoiceQA
 from app.sources.manual_url import ManualUrlAdapter
 from app.sources.daily_feed_json import DailyFeedJsonAdapter
@@ -512,12 +521,13 @@ def test_approved_brief_can_generate_render_package(client):
     assert "00:00:00,000 -->" in srt
     subtitle_items = json.loads((output_dir / "subtitles.json").read_text(encoding="utf-8"))
     assert subtitle_items
-    assert all(len(item["text"]) <= 18 for item in subtitle_items)
+    assert all(len(line) <= 22 for item in subtitle_items for line in item["text"].splitlines())
+    assert all("source_segment" in item for item in subtitle_items)
 
     for filename in ["cover.png", "card_01_topic.png", "card_02_fact_check.png", "card_03_timeline.png", "card_04_sources.png"]:
         with Image.open(output_dir / filename) as image:
             assert image.format == "PNG"
-            assert image.size == (1080, 1920)
+            assert image.size == (1920, 1080)
 
     readiness = json.loads((output_dir / "readiness_report.json").read_text(encoding="utf-8"))
     assert readiness["ready"] is True
@@ -681,7 +691,12 @@ def test_approved_with_render_package_can_render_and_download_final_video(client
     assert report["duration_seconds"] >= 45
     assert report["video_size_bytes"] > 0
     assert report["files"]["final_video"].endswith("final_video.mp4")
+    assert report["subtitles_burned"] is True
     assert report["subtitles_burned_in"] is True
+    assert report["video_frame_timing_mode"] == "cfr_30_before_subtitles"
+    assert report["subtitle_audio_sync_status"] in {"passed", "preview_only"}
+    assert report["subtitle_audio_sync"]["burned_subtitle_visual_verification"]["status"] == "passed"
+    assert "subtitles=" in report["subtitle_filter"] or "drawtext=" in report["subtitle_filter"]
     assert report["automatic_publishing"] is False
     tts_metadata = json.loads((output_dir / "tts_metadata.json").read_text(encoding="utf-8"))
     assert tts_metadata["voice"] == "neutral_zh"
@@ -725,6 +740,7 @@ def test_approved_with_final_video_can_generate_platform_package_and_download(cl
     assert payload["qa_report"]["audio_codec"] == "aac"
     assert payload["qa_report"]["has_video"] is True
     assert payload["qa_report"]["has_audio"] is True
+    assert payload["qa_report"]["subtitle_audio_sync"]["status"] in {"passed", "preview_only"}
     assert payload["copy_compliance_report"]["overall_status"] == "passed"
     assert Path(payload["package_path"]).exists()
     assert Path(payload["package_path"]).stat().st_size > 0
@@ -732,11 +748,14 @@ def test_approved_with_final_video_can_generate_platform_package_and_download(cl
     output_dir = Path(payload["output_dir"])
     required = {
         "final_video.mp4",
+        "cover.png",
+        "card_01_topic.png",
         "bilibili.json",
         "xiaohongshu.json",
         "douyin.json",
         "youtube_shorts.json",
         "qa_report.json",
+        "subtitle_audio_sync_report.json",
         "copy_compliance_report.json",
         "sources.json",
         "safety_review.json",
@@ -745,10 +764,12 @@ def test_approved_with_final_video_can_generate_platform_package_and_download(cl
         "platform_package.zip",
     }
     assert required.issubset({path.name for path in output_dir.iterdir()})
+    assert payload["cover_assets"]["cover.png"].endswith("cover.png")
 
     for platform in ["bilibili", "xiaohongshu", "douyin", "youtube_shorts"]:
         platform_copy = json.loads((output_dir / f"{platform}.json").read_text(encoding="utf-8"))
         assert len(platform_copy["title_options"]) >= 3
+        assert "Use cover.png first" in platform_copy["cover_selection"]
         assert "Sources:" in platform_copy["source_disclosure"]
         assert "AI 辅助整理" in platform_copy["ai_disclosure"]
         assert "Manual publish only" in "\n".join(platform_copy["manual_publish_checklist"])
@@ -1336,6 +1357,16 @@ def test_topic_needing_evidence_cannot_generate_brief(client):
     assert response.status_code == 409
 
 
+def test_illegal_policy_word_alone_does_not_make_topic_high_risk(client):
+    promote_manual_source(
+        client,
+        source_url="https://example.org/editorial/ordinary-legal-policy-001",
+        excerpt="A reviewed public source explains what conduct is illegal under election law and describes compliance requirements.",
+    )
+    topic = client.post("/editorial/topics/generate").json()["topics"][0]
+    assert topic["status"] == "pending"
+
+
 def test_rejected_topic_cannot_generate_brief(client):
     promote_manual_source(
         client,
@@ -1399,6 +1430,436 @@ def test_schedule_requires_reviewer_note(client):
     )
     assert scheduled.status_code == 200
     assert scheduled.json()["status"] == "ready_for_brief"
+
+
+def test_daily_digest_deduplicates_reposted_same_story(monkeypatch):
+    monkeypatch.setenv("TRUMPPLUS_TOPIC_DATE_FILTER", "target_date")
+    selector = TopicSelector()
+
+    def post(post_id: int, text: str):
+        return type(
+            "PostLike",
+            (),
+            {
+                "id": post_id,
+                "topic": "source-reviewed public item",
+                "summary": text,
+                "short_excerpt": text,
+                "source_policy": {"adapter_name": "truth_fetcher"},
+            },
+        )()
+
+    selected = selector._daily_digest_posts(
+        [
+            post(1, "RT Afghanistan War: 20 years, 2,000 DEAD. Venezuela War: 1 day, 0 DEAD. Iran Military Conflict: 4 days."),
+            post(2, "Afghanistan War: 20 years, 2,000 DEAD. Venezuela War: 1 day, 0 DEAD. Iran Military Conflict: 4 days."),
+            post(3, "Effective August 1st, all Generic Drugs being brought into the United States will continue to have a tariff."),
+        ]
+    )
+
+    assert [item.id for item in selected] == [1, 3]
+
+
+def test_daily_digest_excludes_low_signal_greeting(monkeypatch):
+    monkeypatch.setenv("TRUMPPLUS_TOPIC_DATE_FILTER", "target_date")
+    selector = TopicSelector()
+
+    def post(post_id: int, text: str):
+        return type(
+            "PostLike",
+            (),
+            {
+                "id": post_id,
+                "topic": "source-reviewed public item",
+                "summary": text,
+                "short_excerpt": text,
+                "source_policy": {"adapter_name": "truth_fetcher"},
+                "ranking_score": None,
+            },
+        )()
+
+    selected = selector._daily_digest_posts(
+        [
+            post(1, "The Failing New York Magazine wrote a story that I wasn’t down at the World Trade Center after the Tragedy of September 11th."),
+            post(2, "Happy Birthday Mary, Queen of Victories!"),
+            post(3, "Everyone knows that Canada doesn’t let our Great Dairy Farmers sell into the Canadian Market and I am directing the GSA and USTR to remove Canadian-origin products from GSA’s Multiple Award Schedules unless Canada restores full and fair reciprocity."),
+        ]
+    )
+
+    assert [item.id for item in selected] == [1, 3]
+
+
+def test_daily_digest_keeps_substantive_sep_9_headline_shares(monkeypatch):
+    monkeypatch.setenv("TRUMPPLUS_TOPIC_DATE_FILTER", "target_date")
+    selector = TopicSelector()
+
+    def post(post_id: int, text: str):
+        return type(
+            "PostLike",
+            (),
+            {
+                "id": post_id,
+                "topic": "source-reviewed public item",
+                "summary": text,
+                "short_excerpt": text,
+                "source_policy": {"adapter_name": "truth_fetcher"},
+            },
+        )()
+
+    selected = selector._daily_digest_posts(
+        [
+            post(1, "“Words of Wisdom” from Phil Flynn, one of the World’s Great Oil and Energy Analysts — A MUST SEE! President DONALD J. TRUMP"),
+            post(2, "Declassified FBI notes expose discrepancies between Flynn interview, official FBI records:"),
+        ]
+    )
+
+    assert [item.id for item in selected] == [1, 2]
+
+
+def test_topic_date_filter_keeps_utc_or_automation_today_boundary(monkeypatch):
+    monkeypatch.setenv("TRUMPPLUS_SOURCE_TIMEZONE", "America/New_York")
+    monkeypatch.setenv("TRUMPPLUS_AUTOMATION_TIMEZONE", "Asia/Shanghai")
+    selector = TopicSelector()
+    post = type("PostLike", (), {"published_at": datetime(2026, 9, 14, 1, 3, tzinfo=timezone.utc)})()
+
+    assert selector._published_date(post).isoformat() == "2026-09-13"
+    assert selector._matches_target_date(post, datetime(2026, 9, 14, tzinfo=timezone.utc).date()) is True
+
+
+def test_daily_digest_keeps_iran_gas_headline_share(monkeypatch):
+    monkeypatch.setenv("TRUMPPLUS_TOPIC_DATE_FILTER", "target_date")
+    selector = TopicSelector()
+
+    def post(post_id: int, text: str):
+        return type(
+            "PostLike",
+            (),
+            {
+                "id": post_id,
+                "topic": "source-reviewed public item",
+                "summary": text,
+                "short_excerpt": text,
+                "source_policy": {"adapter_name": "truth_fetcher"},
+            },
+        )()
+
+    selected = selector._daily_digest_posts(
+        [
+            post(1, "Iranians Are Running Out of Gas as Economic Squeeze Takes Hold:"),
+            post(2, "First interior renderings of the magnificent new Ballroom at the White House. Massively expensive, but free of charge to the American Taxpayer — On budget, and ahead of schedule!"),
+        ]
+    )
+
+    assert [item.id for item in selected] == [1, 2]
+
+
+def test_trump_plus_sep_14_template_explains_posts_in_chinese():
+    posts = [
+        {
+            "post_id": "source-review-782",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/117266699812092755",
+            "summary": "The White House was in very bad condition, both inside and out. Frankly, it was a “dump!” Past Presidents did not take care of it. Attached are pictures of BEFORE and AFTER.",
+            "short_excerpt": "",
+            "topic": "source-reviewed public item",
+        },
+        {
+            "post_id": "source-review-786",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/117266420132610360",
+            "summary": "First interior renderings of the magnificent new Ballroom at the White House. Massively expensive, but free of charge to the American Taxpayer — On budget, and ahead of schedule!",
+            "short_excerpt": "",
+            "topic": "source-reviewed public item",
+        },
+        {
+            "post_id": "source-review-789",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/117266146923128186",
+            "summary": "Iranians Are Running Out of Gas as Economic Squeeze Takes Hold:",
+            "short_excerpt": "",
+            "topic": "source-reviewed public item",
+        },
+        {
+            "post_id": "source-review-783",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/117266645297015166",
+            "summary": "Congratulations to Shane Lowry on his GREAT Win at Trump International Golf Links, Ireland!",
+            "short_excerpt": "",
+            "topic": "source-reviewed public item",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [], "目前缺乏足够公开证据，不能写作已经证实的事实")
+
+    assert script["title"] == "特朗普日更｜白宫又动了？舞厅效果图！伊朗汽油短缺！"
+    assert "不是普通家装分享" in script["text"]
+    assert "伊朗人在经济挤压下快没汽油了" in script["text"]
+    assert "Shane Lowry" in script["text"]
+    assert "How about" not in script["text"]
+
+
+def test_trump_plus_style_translates_today_source_labels():
+    guide = TrumpPlusStyleGuide()
+    posts = [
+        {
+            "post_id": "p1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p1",
+            "summary": "Effective August 1st, all Generic Drugs being brought into the United States will continue to have a tariff.",
+        },
+        {
+            "post_id": "p2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p2",
+            "summary": "RT Afghanistan War: 20 years, 2,000 DEAD. Venezuela War: 1 day, 0 DEAD. Iran Military Conflict: 4 days.",
+        },
+        {
+            "post_id": "p3",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p3",
+            "summary": "After meeting with the President of Lebanon, Joseph Aoun, I am directing my Administration to allow all U.S. airline carriers to fly directly to Lebanon.",
+        },
+    ]
+
+    labels = [guide.topic_label(post) for post in posts]
+    script = guide.build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+
+    assert labels == ["仿制药关税加码", "战争成本叙事升温", "黎巴嫩航线开放"]
+    assert "RT Afghanistan" not in script["text"]
+    assert "Effective August" not in script["title"]
+
+
+def test_trump_plus_style_builds_substantive_sep_7_digest():
+    posts = [
+        {
+            "post_id": "s1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s1",
+            "summary": "Exclusive — Orthodox Patriarch Encourages All World Leaders to Follow Trump, Vance in Visiting Jerusalem’s Church of Holy Sepulchre.",
+        },
+        {
+            "post_id": "s2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s2",
+            "summary": "Oil prices will drop precipitously when we WIN the war with Iran. Three Dollars a gallon, but ultimately below Two Dollars a gallon. Iran will never have a Nuclear Weapon.",
+        },
+        {
+            "post_id": "s3",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s3",
+            "summary": "US producer prices post largest drop in 14 months; inflation risks still tilted to the upside.",
+        },
+        {
+            "post_id": "s4",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s4",
+            "summary": "Christopher Columbus proudly stands at the entrance to the Eisenhower Executive Office Building, directly adjacent to the White House, in Honor of the Italian American Community.",
+        },
+        {
+            "post_id": "s5",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s5",
+            "summary": "NO MORE SELLING BOMBARDIER IN THE UNITED STATES. Over 50% of their revenue comes from the United States. Canada blocks our GREAT American Banks.",
+        },
+        {
+            "post_id": "s6",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s6",
+            "summary": "Happy Labor Day to all, including the Radical Left Lunatics, Communists, and Dumocrats.",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+    report = ScriptReadabilityQA().review(script["text"])
+    duration = sum(float(segment["duration_seconds"]) for segment in script["segments"])
+
+    assert script["style_profile"]["name"] == "trump_plus_substantive_daily_digest"
+    assert script["style_profile"]["max_main_points"] == 6
+    assert "圣墓教堂" in script["text"]
+    assert "霍尔木兹海峡" in script["text"]
+    assert "PPI" in script["text"]
+    assert "意大利裔" in script["text"]
+    assert "庞巴迪" in script["text"]
+    assert "美国利益要被保护" in script["text"]
+    assert "后续要看对手会不会回应" not in script["text"]
+    assert "公共叙事和议题控制" not in script["text"]
+    assert "这条发帖围绕" not in script["text"]
+    assert "Oil prices will dr" not in script["text"]
+    assert "Christopher Columb" not in script["text"]
+    assert "US producer prices" not in script["title"]
+    assert report["blocking_errors"] == []
+    assert 120 <= duration <= 180
+
+
+def test_trump_plus_style_builds_substantive_sep_8_digest():
+    posts = [
+        {
+            "post_id": "s1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s1",
+            "summary": "The Failing New York Magazine wrote a story that I wasn’t down at the World Trade Center after the Tragedy of September 11th. I was there, obviously not on the same day as the collapse, but shortly thereafter, with a large group of Construction Workers.",
+        },
+        {
+            "post_id": "s2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s2",
+            "summary": "Very dumb and unhappy Fake News CNN reporter, Kaitlan Collins, had a panel where discussions were all FICTION AND LIES. See you all at the Republican National Convention tomorrow night.",
+        },
+        {
+            "post_id": "s3",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s3",
+            "summary": "Wow! The Populist Party in Germany just had a really big night. They finally got tired of horrible Immigration rules and regulations.",
+        },
+        {
+            "post_id": "s4",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s4",
+            "summary": "The Republican National Convention, tomorrow night in Dallas, is really HOT. The American Airlines Center is totally sold out.",
+        },
+        {
+            "post_id": "s5",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s5",
+            "summary": "Everyone knows that Canada doesn’t let our Great Dairy Farmers sell into the Canadian Market. I am directing the GSA, working with the USTR, to remove Canadian-origin products from GSA’s Multiple Award Schedules unless Canada restores full and fair reciprocity.",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+    report = ScriptReadabilityQA().review(script["text"])
+    duration = sum(float(segment["duration_seconds"]) for segment in script["segments"])
+
+    assert script["style_profile"]["name"] == "trump_plus_substantive_daily_digest"
+    assert script["style_profile"]["max_main_points"] == 5
+    assert "世贸中心争议" in script["title"]
+    assert "CNN反击" in script["title"]
+    assert "加拿大采购战" in script["title"]
+    assert "Very dumb and unha" not in script["text"]
+    assert "Wow! The Populist" not in script["text"]
+    assert "The Republican Nat" not in script["text"]
+    assert "这条发帖围绕" not in script["text"]
+    assert "后续要看对手会不会回应" not in script["text"]
+    assert "世贸中心经历自证" in script["text"]
+    assert "政府采购清单不是普通超市货架" in script["text"]
+    assert "不能只凭社交帖直接下结论" in script["text"]
+    assert "接下来盯" not in script["text"]
+    assert "watch_next" not in {segment["kind"] for segment in script["segments"]}
+    assert script["segments"][-1]["kind"] == "show_close"
+    assert script["segments"][-1]["duration_seconds"] <= 2.0
+    assert report["blocking_errors"] == []
+    assert 120 <= duration <= 180
+
+
+def test_trump_plus_style_builds_substantive_sep_9_digest_without_long_tail():
+    posts = [
+        {
+            "post_id": "s1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s1",
+            "summary": "“Words of Wisdom” from Phil Flynn, one of the World’s Great Oil and Energy Analysts — A MUST SEE! President DONALD J. TRUMP",
+        },
+        {
+            "post_id": "s2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/s2",
+            "summary": "Declassified FBI notes expose discrepancies between Flynn interview, official FBI records:",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+    duration = sum(float(segment["duration_seconds"]) for segment in script["segments"])
+    kinds = {segment["kind"] for segment in script["segments"]}
+
+    assert script["style_profile"]["name"] == "trump_plus_substantive_daily_digest"
+    assert "油价叙事" in script["title"]
+    assert "FBI记录争议" in script["title"]
+    assert "Words of Wisdom" not in script["text"]
+    assert "能源价格怎么归因" in script["text"]
+    assert "Michael Flynn" in script["text"]
+    assert "接下来盯" not in script["text"]
+    assert "watch_next" not in kinds
+    assert script["segments"][-1]["kind"] == "show_close"
+    assert script["segments"][-1]["duration_seconds"] <= 2.0
+    assert 120 <= duration <= 180
+
+
+def test_trump_plus_style_trims_unnecessary_closing_tail():
+    posts = [
+        {
+            "post_id": "p1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p1",
+            "summary": "The all Republican Senators! Terminate the Filibuster, and PASS THE SAVE AMERICA ACT, including the Budget, and upcoming Debt Ceiling.",
+        },
+        {
+            "post_id": "p2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p2",
+            "summary": "Congratulations to Alexander Kolodin for his great win in Arizona’s race for Secretary of State.",
+        },
+        {
+            "post_id": "p3",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p3",
+            "summary": "Effective August 1st, all Generic Drugs being brought into the United States will continue to have a tariff.",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "目前缺乏足够公开证据")
+    tail_duration = sum(
+        float(segment["duration_seconds"])
+        for segment in script["segments"]
+        if segment["kind"] in {"safety", "show_close", "watch_next"}
+    )
+
+    assert "watch_next" not in {segment["kind"] for segment in script["segments"]}
+    assert "接下来盯" not in script["text"]
+    assert tail_duration <= 7.0
+    assert script["segments"][-1]["kind"] == "show_close"
+
+
+def test_trump_plus_style_handles_single_bessent_interview_without_truncated_english():
+    post = {
+        "post_id": "117041037772264187",
+        "source_url": "https://truthsocial.com/@realDonaldTrump/117041037772264187",
+        "summary": "Scott Bessent interviewed by Joe Kernen!",
+        "topic": "source-reviewed public item",
+    }
+
+    script = TrumpPlusStyleGuide().build_script([post], [], "目前缺乏足够公开证据")
+    total_duration = sum(float(segment["duration_seconds"]) for segment in script["segments"])
+
+    assert script["title"] == "特朗普日更｜贝森特接受财经专访！"
+    assert "Scott Bessent inte" not in script["text"]
+    assert "司法、行政权" not in script["text"]
+    assert "完整视频、文字稿" in script["text"]
+    assert "不能靠标题补全" in script["text"]
+    assert 120 <= total_duration <= 180
+    assert any(source["type"] == "official_background" for source in script["sources"])
+
+
+def test_trump_plus_style_handles_single_golf_video_without_truncated_english():
+    post = {
+        "post_id": "117257273512193853",
+        "source_url": "https://truthsocial.com/@realDonaldTrump/117257273512193853",
+        "summary": "Such a great golfer. Too bad I have very little time to play!!!",
+        "topic": "source-reviewed public item",
+    }
+
+    script = TrumpPlusStyleGuide().build_script([post], [], "目前缺乏足够公开证据")
+    report = ScriptReadabilityQA().review(script["text"])
+
+    assert script["title"] == "特朗普日更｜今天只发高尔夫！"
+    assert "高尔夫视频帖" in script["text"]
+    assert "Such a great golfe" not in script["text"]
+    assert "Such a great" not in script["title"]
+    assert "不把轻内容解读成政策动作" in script["text"]
+    assert report["blocking_errors"] == []
+
+
+def test_platform_package_sources_include_evidence_archive_url():
+    payload = {
+        "script": {
+            "sources": [
+                {
+                    "url": "https://truthsocial.com/@realDonaldTrump/123",
+                    "post_id": "123",
+                    "type": "post_or_archive",
+                }
+            ]
+        },
+        "evidence_packs": [
+            {
+                "evidence_items": [
+                    {
+                        "source_url": "https://truthsocial.com/@realDonaldTrump/123",
+                        "archive_url": "https://trumpstruth.org/statuses/456",
+                    }
+                ]
+            }
+        ],
+    }
+
+    sources = PlatformPackageBuilder()._sources_with_archives(payload)
+
+    assert sources[0]["archive_url"] == "https://trumpstruth.org/statuses/456"
 
 
 def test_production_run_generates_topics_without_auto_select(monkeypatch, tmp_path):
@@ -2461,10 +2922,771 @@ def test_create_pilot_input_validates_required_fields(tmp_path):
 
 def test_video_template_yaml_loads():
     config = yaml.safe_load(Path("app/config/video_template.yaml").read_text(encoding="utf-8"))
-    assert config["aspect_ratio"] == "9:16"
-    assert config["resolution"]["width"] == 1080
+    assert config["aspect_ratio"] == "16:9"
+    assert config["resolution"]["width"] == 1920
+    assert config["resolution"]["height"] == 1080
     assert config["subtitle_max_chars"] > 0
+    assert config["timing_mode"] == "speech_boundary_locked"
+    assert config["tts_rate"] == "+15%"
+    assert config["subtitle_audio_sync_tolerance_seconds"] <= 0.2
+    assert config["require_word_boundaries_for_edge_tts"] is True
     assert config["show_ai_label"] is True
+    assert config["show_corner_compliance_label"] is False
+    assert config["show_corner_source_label"] is False
+    assert config["show_source_on_final_card"] is True
+    assert config["show_compliance_on_final_card"] is True
+    assert config["show_lower_caption_text"] is False
+
+
+def test_card_renderer_does_not_emit_corner_labels_on_main_cards(tmp_path):
+    payload = {
+        "title": "特朗普日更｜测试",
+        "script": {"sources": [{"url": "https://example.org/source-1"}, {"url": "https://example.org/source-2"}]},
+        "ranked_posts": [{"summary": "测试主线"}],
+        "fact_checks": [{"verdict": "unclear"}],
+    }
+    cards = CardRenderer(
+        template_config={
+            "show_source_numbers": True,
+            "show_corner_compliance_label": False,
+            "show_corner_source_label": False,
+        }
+    ).render_cards(payload, tmp_path)
+    main_cards = [card for card in cards if not card["is_sources_card"]]
+    assert main_cards
+    assert all(card["corner_label_text"] is None for card in main_cards)
+
+
+def test_card_renderer_creates_ai_trump_portrait_cover(tmp_path):
+    payload = {
+        "title": "特朗普日更｜预算法案继续施压！亚利桑那州务卿背书！",
+        "script": {"sources": [{"url": "https://truthsocial.com/@realDonaldTrump/116984230117651831"}]},
+        "ranked_posts": [
+            {
+                "summary": "Terminate the Filibuster and PASS THE SAVE AMERICA ACT including the Budget. Congratulations to Alexander Kolodin for his great win and proven winner status.",
+                "topic": "source-reviewed public item",
+                "published_at": "2026-07-26T03:48:11+00:00",
+            }
+        ],
+        "fact_checks": [{"verdict": "unclear"}],
+    }
+    cards = CardRenderer().render_cards(payload, tmp_path)
+    cover = next(card for card in cards if card["filename"] == "cover.png")
+    cover_path = Path(cover["path"])
+
+    assert cover["scene_type"] == "ai_portrait_cover"
+    assert cover["cover_mood"] == "conflict"
+    assert CardRenderer()._cover_headline_lines(payload["title"]) == ["预算法案继续施压", "亚利桑那州务卿背书"]
+    assert cover_path.exists()
+    with Image.open(cover_path) as image:
+        assert image.size == (1920, 1080)
+        assert image.getbbox() is not None
+
+
+def test_platform_copy_prefers_ai_cover_and_hot_title_options():
+    payload = {
+        "title": "特朗普日更｜预算法案继续施压！亚利桑那州务卿背书！",
+        "script": {
+            "title": "特朗普日更｜预算法案继续施压！亚利桑那州务卿背书！",
+            "sources": [{"url": "https://truthsocial.com/@realDonaldTrump/116984230117651831", "type": "post_or_archive"}],
+        },
+        "ranked_posts": [{"summary": "预算与州级选举背书", "topic": "source-reviewed public item"}],
+        "fact_checks": [{"verdict": "unclear"}],
+    }
+    profile = {"title_max_chars": 80, "description_max_chars": 1000, "tag_max_count": 8}
+    copy = PlatformCopyGenerator().generate("bilibili", profile, payload, {"video_path": "final_video.mp4"})
+
+    assert copy["title_options"][0].startswith("特朗普日更｜预算法案继续施压")
+    assert any("特朗普不只是发帖" in title for title in copy["title_options"])
+    assert any("别分开看" in title or "味道就变了" in title for title in copy["title_options"])
+    assert copy["traffic_strategy"]["recommended_title"]
+    assert "反差" in copy["traffic_strategy"]["positioning"]
+    assert "Use cover.png first" in copy["cover_selection"]
+    assert "not a real photo" in copy["cover_selection"]
+
+
+def test_platform_copy_and_published_title_fallback_to_chinese_narration():
+    payload = {
+        "title": "A reviewed public item",
+        "script": {
+            "title": "",
+            "text": "特朗普每日更新。先看这条，预算法案继续施压。他感谢众议院共和党人。",
+            "segments": [
+                {"text": "特朗普每日更新。"},
+                {"text": "先看这条，预算法案继续施压。他感谢众议院共和党人。"},
+            ],
+            "sources": [{"url": "https://truthsocial.com/@realDonaldTrump/116984230117651831", "type": "post_or_archive"}],
+        },
+        "metadata_json": {"target_date": "2026-09-04"},
+        "ranked_posts": [{"summary": "A reviewed public item", "topic": "source-reviewed public item"}],
+        "fact_checks": [{"verdict": "unclear"}],
+    }
+    profile = {"title_max_chars": 80, "description_max_chars": 1000, "tag_max_count": 8}
+
+    copy = PlatformCopyGenerator().generate("bilibili", profile, payload, {"video_path": "final_video.mp4"})
+    dated_title = PublishedOutputOrganizer().dated_title(payload, "2026-09-04")
+
+    assert copy["title_options"][0] == "特朗普日更｜2026年9月4日｜预算法案继续施压"
+    assert dated_title == "特朗普日更｜2026年9月4日｜预算法案继续施压"
+    assert "A reviewed public" not in copy["title_options"][0]
+    assert "A reviewed public" not in copy["description"]
+
+
+def test_published_output_organizer_writes_single_bilibili_upload_info(tmp_path):
+    platform_dir = tmp_path / "platform"
+    platform_dir.mkdir()
+    Image.new("RGB", (1920, 1080), color=(12, 18, 30)).save(platform_dir / "cover.png")
+    (platform_dir / "final_video.mp4").write_bytes(b"video")
+    (platform_dir / "platform_package.zip").write_bytes(b"legacy zip")
+    (platform_dir / "bilibili.json").write_text(
+        json.dumps(
+            {
+                "platform": "bilibili",
+                "title_options": ["旧标题会被日期标题覆盖", "备选标题"],
+                "description": "简介正文\nSources:\nS1: https://example.com",
+                "pinned_comment": "置顶评论正文",
+                "source_disclosure": "Sources:\nS1: https://example.com",
+                "ai_disclosure": "AI 辅助整理 / 人工审核。",
+                "tags": ["公开信息整理", "国际新闻"],
+                "traffic_strategy": {
+                    "recommended_title": "今天这几条别分开看",
+                    "positioning": "用反差、疑问和具体事件提高首屏点击。",
+                    "cover_text_style": "大字只放一个矛盾点。",
+                    "opening_hook": "先确认原帖，再拆为什么值得讲。",
+                },
+                "manual_publish_checklist": ["确认视频和封面。"],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    final_dir = tmp_path / "final"
+    final_dir.mkdir()
+    (final_dir / "render_report.json").write_text(json.dumps({"subtitles_burned": True}), encoding="utf-8")
+    payload = {
+        "id": 99,
+        "title": "圣墓教堂！油价和伊朗！PPI通胀",
+        "metadata_json": {"target_date": "2026-09-07"},
+        "script": {"text": "脚本正文"},
+        "ranked_posts": [],
+    }
+
+    result = PublishedOutputOrganizer(base_dir=tmp_path / "published").archive(
+        payload,
+        {"video_path": str(platform_dir / "final_video.mp4"), "report_path": str(final_dir / "render_report.json"), "duration_seconds": 159.5},
+        platform_dir,
+        publish_date="2026-09-07",
+    )
+
+    output_dir = Path(result["output_dir"])
+    publish_dir = output_dir / "publish_package"
+    supporting_dir = output_dir / "supporting_files"
+    upload_info = (publish_dir / "bilibili_upload_info.txt").read_text(encoding="utf-8")
+    assert "标题：特朗普日更｜2026年9月7日｜圣墓教堂！油价和伊朗！PPI通胀" in upload_info
+    assert "视频：final_video.mp4" in upload_info
+    assert "封面：cover.png" in upload_info
+    assert "首页推荐封面：cover_home_4x3.png（4:3）" in upload_info
+    assert "字幕备份：../supporting_files/subtitles.srt（如需单独上传）" in upload_info
+    assert "标签：公开信息整理、国际新闻" in upload_info
+    assert "## 流量包装建议" in upload_info
+    assert "推荐标题：今天这几条别分开看" in upload_info
+    assert "封面策略：大字只放一个矛盾点。" in upload_info
+    assert "简介正文" in upload_info
+    assert "来源：" in upload_info
+    assert "仅人工发布：" in upload_info
+    assert "置顶评论正文" in upload_info
+    assert sorted(path.name for path in publish_dir.iterdir()) == [
+        "bilibili_upload_info.txt",
+        "cover.png",
+        "cover_home_4x3.png",
+        "final_video.mp4",
+    ]
+    assert (supporting_dir / "bilibili.json").is_file()
+    assert (supporting_dir / "script.txt").read_text(encoding="utf-8") == "脚本正文"
+    assert (supporting_dir / "render_report.json").is_file()
+    assert json.loads((supporting_dir / "bilibili.json").read_text(encoding="utf-8"))["home_cover_path"] == "cover_home_4x3.png"
+    metadata = json.loads((supporting_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert metadata["publish_package_dir"].endswith("publish_package")
+    assert metadata["supporting_files_dir"].endswith("supporting_files")
+    assert not (output_dir / "final_video.mp4").exists()
+    assert not (output_dir / "bilibili_upload_info.txt").exists()
+    with Image.open(publish_dir / "cover_home_4x3.png") as home_cover:
+        assert home_cover.size == (1600, 1200)
+    for obsolete in [
+        "bilibili_title.txt",
+        "bilibili_description.txt",
+        "bilibili_tags.txt",
+        "bilibili_pinned_comment.txt",
+        "platform_package.zip",
+    ]:
+        assert not (output_dir / obsolete).exists()
+
+
+def test_sources_card_contains_source_and_compliance_summary(tmp_path):
+    payload = {
+        "title": "特朗普日更｜测试",
+        "script": {"sources": [{"url": "https://truthsocial.com/@realDonaldTrump/123456789012"}]},
+        "ranked_posts": [{"summary": "测试主线"}],
+        "fact_checks": [{"verdict": "unclear"}],
+    }
+    cards = CardRenderer().render_cards(payload, tmp_path)
+    sources_card = next(card for card in cards if card["is_sources_card"])
+    assert sources_card["contains_source_summary"] is True
+    assert sources_card["contains_compliance_summary"] is True
+    text = CardRenderer()._sources_text(payload["script"]["sources"])
+    assert "公开信息整理与 AI 辅助解析" in text
+    assert "非真实新闻截图" in text
+    assert "S1:" in text
+
+
+def test_subtitle_generator_creates_non_empty_srt_from_narration(tmp_path):
+    segments = [
+        {"index": 1, "text": "特朗普日更。今天三个信号同时出现。", "duration_seconds": 4.0},
+        {"index": 2, "text": "司法转向，安全加码，公共符号重塑。", "duration_seconds": 5.0},
+    ]
+    result = SubtitleGenerator(max_chars=20).generate(
+        "\n".join(segment["text"] for segment in segments),
+        tmp_path,
+        duration_target_seconds=9,
+        script_segments=segments,
+    )
+    srt = Path(result["srt_path"]).read_text(encoding="utf-8")
+    items = json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
+    assert "00:00:00,000 -->" in srt
+    assert items
+    assert all(item["text"] for item in items)
+    assert all("source_segment" in item for item in items)
+    assert items[0]["start_seconds"] == 0
+    assert items[-1]["end_seconds"] == 9
+    assert all(item["end_seconds"] > item["start_seconds"] for item in items)
+    assert all(items[index]["start_seconds"] >= items[index - 1]["end_seconds"] for index in range(1, len(items)))
+    assert not [item for item in items if item["text"].strip() in "。，！？!?"]
+
+
+def test_trump_plus_style_uses_varied_daily_brief_language():
+    posts = [
+        {
+            "source_url": "https://truthsocial.com/@realDonaldTrump/1",
+            "post_id": "1",
+            "summary": "Justin Gaethje after his Big Victory, and attaining the UFC World Championship, at the front door of the White House.",
+        },
+        {
+            "source_url": "https://truthsocial.com/@realDonaldTrump/2",
+            "post_id": "2",
+            "summary": "My father, grandparents, uncle, and aunt!",
+        },
+        {
+            "source_url": "https://truthsocial.com/@realDonaldTrump/3",
+            "post_id": "3",
+            "summary": "My father and mentor, Fred C. Trump!",
+        },
+    ]
+    script = TrumpPlusStyleGuide().build_script(posts, [], "目前缺乏足够公开证据")
+    segment_texts = [segment["text"] for segment in script["segments"]]
+
+    assert not all(text.startswith("第") for text in segment_texts if "信号" in text)
+    assert any(text.startswith("第一条先落在") for text in segment_texts)
+    assert any(text.startswith("第二个画面换到") for text in segment_texts)
+    assert any(text.startswith("放到传播层面看") for text in segment_texts)
+    assert "RT @" not in script["text"]
+
+
+def test_trump_plus_style_maps_current_public_posts_to_chinese_labels():
+    guide = TrumpPlusStyleGuide()
+    posts = [
+        {"summary": "Thank you! NATO is stronger because Trump demanded more."},
+        {"summary": "Toyota is moving from Mexico to the United States (Texas!). Tariffs at work!"},
+        {"summary": "American Exceptionalism & Manifest Destiny: Trump Gives 4th of July Speech for the Ages."},
+    ]
+
+    assert [guide.topic_label(post) for post in posts] == ["北约安全叙事", "关税与制造业回流", "美国250周年演讲"]
+    script = guide.build_script(
+        [{**post, "source_url": f"https://example.com/{index}", "post_id": str(index)} for index, post in enumerate(posts)],
+        [],
+        "目前缺乏足够公开证据",
+    )
+    assert "American Exception" not in script["title"]
+    assert "Thank you! NATO is" not in script["text"]
+    assert "北约安全叙事" in script["text"]
+
+
+def test_trump_plus_style_maps_diplomacy_and_air_force_one_to_chinese_labels():
+    guide = TrumpPlusStyleGuide()
+    posts = [
+        {"summary": "President Zelenskyy and I just had a News Conference with the Fake News. It went very well."},
+        {"summary": "To honor our brave men and women of the Military, we are sending the brand new Air Force One to Mildenhall Air Force Base."},
+        {"summary": "A Judge in the Middle District of Florida just issued a ruling."},
+    ]
+
+    assert [guide.topic_label(post) for post in posts] == ["泽连斯基记者会", "新空军一号亮相", "佛州法官裁定"]
+    script = guide.build_script(
+        [{**post, "source_url": f"https://example.com/{index}", "post_id": str(index)} for index, post in enumerate(posts)],
+        [],
+        "目前缺乏足够公开证据",
+    )
+    assert "To honor our brave" not in script["text"]
+    assert "President Zelensky" not in script["text"]
+    assert "泽连斯基记者会" in script["text"]
+    assert "新空军一号亮相" in script["text"]
+
+
+def _write_visual_fixtures(root: Path, names: list[str]) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for index, name in enumerate(names):
+        color = (40 + index * 7 % 180, 60 + index * 11 % 160, 90 + index * 13 % 150)
+        Image.new("RGB", (1280, 720), color).save(root / name)
+    return root
+
+
+def test_ffmpeg_renderer_rotates_related_visual_assets_for_same_story(tmp_path, monkeypatch):
+    asset_root = _write_visual_fixtures(
+        tmp_path / "generated_visuals",
+        ["sports_white_house.png", "white_house_security.png", "newsroom_digest.png"],
+    )
+    monkeypatch.setattr("app.renderers.ffmpeg_renderer.GENERATED_VISUAL_ROOT", asset_root)
+    renderer = FFMpegRenderer()
+    signal = {
+        "kind": "signal",
+        "source_index": 0,
+        "text": "第一条先落在UFC冠军亮相白宫。他发布 UFC 选手 Justin Gaethje 在白宫门前的内容。",
+    }
+    judgment = {
+        "kind": "signal_judgment",
+        "source_index": 0,
+        "text": "看点在这里：体育人物、白宫空间和胜利叙事被放在同一画面里。",
+    }
+
+    signal_asset = renderer._generated_visual_for_segment(signal, 3)
+    judgment_asset = renderer._generated_visual_for_segment(judgment, 4)
+
+    assert signal_asset is not None
+    assert judgment_asset is not None
+    assert signal_asset.exists()
+    assert judgment_asset.exists()
+    assert signal_asset != judgment_asset
+
+
+def test_ffmpeg_renderer_uses_financial_interview_visuals_and_chinese_topic(tmp_path, monkeypatch):
+    asset_root = _write_visual_fixtures(
+        tmp_path / "generated_visuals",
+        ["financial_interview_studio.png", "newsroom_digest.png"],
+    )
+    monkeypatch.setattr("app.renderers.ffmpeg_renderer.GENERATED_VISUAL_ROOT", asset_root)
+    renderer = FFMpegRenderer()
+    segment = {
+        "kind": "context",
+        "source_index": 0,
+        "text": "背景上，美国财政部官网将贝森特列为第七十九任财政部长。",
+    }
+
+    candidates = renderer._generated_visual_candidates_for_segment(segment)
+
+    assert candidates
+    assert candidates[0].name == "financial_interview_studio.png"
+    assert "courthouse_documents.png" not in {path.name for path in candidates}
+    assert renderer._generated_visual_candidates_for_segment({"kind": "signal", "text": "贝森特接受财经专访"}) == []
+    assert renderer._visual_topic_from_source_text("Scott Bessent interviewed by Joe Kernen!") == "贝森特接受财经专访"
+
+
+def test_ffmpeg_renderer_uses_sports_visuals_for_single_golf_light_content(tmp_path, monkeypatch):
+    asset_root = _write_visual_fixtures(
+        tmp_path / "generated_visuals",
+        ["sports_white_house.png", "newsroom_digest.png"],
+    )
+    monkeypatch.setattr("app.renderers.ffmpeg_renderer.GENERATED_VISUAL_ROOT", asset_root)
+    renderer = FFMpegRenderer()
+    segment = {
+        "kind": "background",
+        "source_index": None,
+        "text": "这条高尔夫视频应该如实呈现：它是轻内容，不是重大政策。",
+    }
+
+    candidates = renderer._generated_visual_candidates_for_segment(segment)
+    priority = renderer._priority_generated_visual_for_segment(segment)
+
+    assert candidates
+    assert candidates[0].name == "sports_white_house.png"
+    assert "courthouse_documents.png" not in {path.name for path in candidates}
+    assert priority is not None
+    assert priority.name in {"sports_white_house.png", "newsroom_digest.png"}
+
+
+def test_ffmpeg_renderer_maps_current_chinese_labels_to_relevant_assets(tmp_path, monkeypatch):
+    renderer = FFMpegRenderer()
+    cases = [
+        ("美国250周年演讲", "america_250_celebration.png"),
+        ("北约安全叙事", "white_house_security.png"),
+        ("关税与制造业回流", "manufacturing_trade_factory.png"),
+        ("预算法案继续施压", "agenda_control_wall.png"),
+        ("亚利桑那州务卿背书", "agenda_control_wall.png"),
+        ("仿制药关税加码", "manufacturing_trade_factory.png"),
+        ("战争成本叙事升温", "white_house_security.png"),
+        ("黎巴嫩航线开放", "diplomatic_press_conference.png"),
+        ("移民责任攻防", "white_house_security.png"),
+        ("泽连斯基记者会", "diplomatic_press_conference.png"),
+        ("新空军一号亮相", "air_force_base_aircraft.png"),
+        ("佛州法官裁定", "courthouse_documents.png"),
+        ("圣墓教堂访问", "jerusalem_holy_sepulchre.png"),
+        ("油价和伊朗", "iran_oil_hormuz.png"),
+        ("PPI通胀", "ppi_inflation_data.png"),
+        ("庞巴迪贸易", "canada_bombardier_trade.png"),
+        ("世贸中心争议", "wtc_911_media_dispute.png"),
+        ("CNN记者争议", "cnn_media_panel.png"),
+        ("德国民粹党移民议题", "germany_populist_immigration.png"),
+        ("共和党大会达拉斯预热", "rnc_dallas_convention.png"),
+        ("加拿大政府采购施压", "canada_procurement_trade.png"),
+    ]
+    asset_root = _write_visual_fixtures(tmp_path / "generated_visuals", sorted({expected for _, expected in cases}))
+    monkeypatch.setattr("app.renderers.ffmpeg_renderer.GENERATED_VISUAL_ROOT", asset_root)
+
+    for text, expected in cases:
+        candidates = renderer._generated_visual_candidates_for_segment({"kind": "signal", "text": text})
+        assert any(path.name == expected for path in candidates)
+
+
+def test_trump_plus_style_expands_for_chinese_viewers():
+    posts = [
+        {
+            "post_id": "p1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p1",
+            "summary": "Effective August 1st, all Generic Drugs being brought into the United States will continue to have a tariff.",
+        },
+        {
+            "post_id": "p2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p2",
+            "summary": "Afghanistan War: 20 years, 2,000 DEAD. Venezuela War: 1 day, 0 DEAD. Iran Military Conflict: 4 days.",
+        },
+        {
+            "post_id": "p3",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p3",
+            "summary": "After meeting with the President of Lebanon, Joseph Aoun, I am directing my Administration to allow all U.S. airline carriers to fly directly to Lebanon.",
+        },
+        {
+            "post_id": "p4",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p4",
+            "summary": "Blame immigration chaos on Biden and Harris — not Trump.",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+    kinds = [segment["kind"] for segment in script["segments"]]
+
+    assert kinds.count("china_view") == 4
+    assert "中文观众" in script["text"] or "国内观众" in script["text"] or "B 站观众" in script["text"]
+    assert sum(float(segment["duration_seconds"]) for segment in script["segments"]) >= 120
+    assert script["style_profile"]["max_main_points"] == 4
+    assert "这四件事不要分开看" in script["text"]
+
+
+def test_trump_plus_style_handles_two_post_daily_digest_labels_and_duration():
+    posts = [
+        {
+            "post_id": "p1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p1",
+            "summary": "The all Republican Senators! Terminate the Filibuster, and PASS THE SAVE AMERICA ACT, including the Budget, and upcoming Debt Ceiling.",
+        },
+        {
+            "post_id": "p2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p2",
+            "summary": "Congratulations to Alexander Kolodin for his great win in Arizona’s race for Secretary of State.",
+        },
+    ]
+
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+
+    assert "预算法案继续施压" in script["title"]
+    assert "亚利桑那州务卿背书" in script["title"]
+    assert "Congratulations to" not in script["title"]
+    assert "中文观众" in script["text"] or "国内观众" in script["text"] or "B 站观众" in script["text"]
+    assert 120 <= sum(float(segment["duration_seconds"]) for segment in script["segments"]) <= 180
+    assert "动员" not in script["text"]
+    assert "支持" not in script["text"]
+
+
+def test_ffmpeg_renderer_requires_visual_asset_coverage_for_each_story(tmp_path, monkeypatch):
+    asset_root = _write_visual_fixtures(
+        tmp_path / "generated_visuals",
+        [
+            "manufacturing_trade_factory.png",
+            "courthouse_documents.png",
+            "newsroom_digest.png",
+            "white_house_security.png",
+            "air_force_base_aircraft.png",
+            "agenda_control_wall.png",
+            "diplomatic_press_conference.png",
+        ],
+    )
+    monkeypatch.setattr("app.renderers.ffmpeg_renderer.GENERATED_VISUAL_ROOT", asset_root)
+    renderer = FFMpegRenderer()
+    posts = [
+        {
+            "post_id": "p1",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p1",
+            "summary": "Effective August 1st, all Generic Drugs being brought into the United States will continue to have a tariff.",
+        },
+        {
+            "post_id": "p2",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p2",
+            "summary": "Afghanistan War: 20 years, 2,000 DEAD. Venezuela War: 1 day, 0 DEAD. Iran Military Conflict: 4 days.",
+        },
+        {
+            "post_id": "p3",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p3",
+            "summary": "After meeting with the President of Lebanon, Joseph Aoun, I am directing my Administration to allow all U.S. airline carriers to fly directly to Lebanon.",
+        },
+        {
+            "post_id": "p4",
+            "source_url": "https://truthsocial.com/@realDonaldTrump/posts/p4",
+            "summary": "Blame immigration chaos on Biden and Harris — not Trump.",
+        },
+    ]
+    script = TrumpPlusStyleGuide().build_script(posts, [{"verdict": "opinion"}], "这属于政治表态或观点，不作为事实结论呈现")
+    for index, segment in enumerate(script["segments"], start=1):
+        segment["index"] = index
+    manifest = {
+        "brief_id": 1000,
+        "duration_target_seconds": int(sum(float(segment["duration_seconds"]) for segment in script["segments"])),
+        "source_contexts": [
+            {
+                "source_id": f"S{index}",
+                "url": post["source_url"],
+                "topic": "source-reviewed public item",
+                "summary": post["summary"],
+            }
+            for index, post in enumerate(posts, start=1)
+        ],
+        "script_segments": script["segments"],
+    }
+
+    scenes = renderer._build_scene_images(manifest, tmp_path, tmp_path)
+    coverage = renderer._story_visual_coverage(renderer._scene_timeline(scenes))
+
+    assert set(coverage) == {"S1", "S2", "S3", "S4"}
+    assert all(item["has_media_or_asset"] for item in coverage.values())
+    assert all(
+        scene["visual_kind"].startswith("asset:") or scene["visual_kind"].startswith("source_media:")
+        for scene in scenes
+        if scene.get("source_index") is not None
+    )
+
+
+def test_ffmpeg_renderer_retimes_scenes_by_narration_text_weight():
+    renderer = FFMpegRenderer()
+    manifest = {
+        "duration_target_seconds": 10,
+        "script_segments": [
+            {"index": 1, "kind": "show_open", "text": "特朗普日更。", "duration_seconds": 5},
+            {
+                "index": 2,
+                "kind": "signal",
+                "source_index": 0,
+                "text": "第一条先落在夏令时法案推进。他转发众议院通过永久夏令时相关法案的报道，并称这是美国的好消息。",
+                "duration_seconds": 5,
+            },
+        ],
+    }
+
+    retimed = renderer._retime_manifest_for_audio(manifest, 10)
+    segments = retimed["script_segments"]
+
+    assert round(sum(segment["duration_seconds"] for segment in segments), 3) == 10
+    assert segments[1]["duration_seconds"] > segments[0]["duration_seconds"]
+
+
+def test_ffmpeg_renderer_never_stretches_audio_to_planned_script_duration():
+    renderer = FFMpegRenderer()
+    manifest = {
+        "duration_target_seconds": 127,
+        "script_segments": [
+            {"index": 1, "kind": "show_open", "text": "特朗普日更。", "duration_seconds": 20},
+            {"index": 2, "kind": "signal", "text": "今天检查字幕声音同步。", "duration_seconds": 107},
+        ],
+    }
+
+    retimed = renderer._retime_manifest_for_audio(manifest, 113.472)
+
+    assert retimed["duration_target_seconds"] == 113.472
+    assert round(sum(float(item["duration_seconds"]) for item in retimed["script_segments"]), 3) == 113.472
+    assert retimed["subtitle_items"][-1]["end_seconds"] == 113.472
+    assert retimed["subtitle_timing_mode"] == "audio_duration_weighted_preview"
+
+
+def test_subtitle_generator_uses_measured_word_boundaries_and_restores_punctuation():
+    generator = SubtitleGenerator(max_chars=8)
+    script_segments = [{"index": 1, "text": "今天检查字幕和声音同步。"}]
+    alignment_segments = [
+        {
+            "index": 1,
+            "start_seconds": 0.0,
+            "end_seconds": 2.5,
+            "boundaries": [
+                {"text": "今天", "start_seconds": 0.1, "end_seconds": 0.45},
+                {"text": "检查", "start_seconds": 0.46, "end_seconds": 0.75},
+                {"text": "字幕", "start_seconds": 0.76, "end_seconds": 1.05},
+                {"text": "和", "start_seconds": 1.06, "end_seconds": 1.18},
+                {"text": "声音", "start_seconds": 1.19, "end_seconds": 1.55},
+                {"text": "同步", "start_seconds": 1.56, "end_seconds": 2.1},
+            ],
+        }
+    ]
+
+    items = generator.items_from_word_boundaries(script_segments, alignment_segments)
+
+    assert items[0]["start_seconds"] == 0.1
+    assert items[-1]["end_seconds"] == 2.5
+    assert all(item["alignment_mode"] == "word_boundary" for item in items)
+    assert "".join(item["text"].replace("\n", "") for item in items) == "今天检查字幕和声音同步。"
+
+
+def test_ffmpeg_renderer_precise_alignment_drives_segments_subtitles_and_sync_qa():
+    renderer = FFMpegRenderer()
+    manifest = {
+        "brief_id": 1,
+        "duration_target_seconds": 12,
+        "script_segments": [
+            {"index": 1, "text": "第一段。", "duration_seconds": 6},
+            {"index": 2, "text": "第二段。", "duration_seconds": 6},
+        ],
+    }
+    alignment = {
+        "mode": "edge_word_boundary_segmented",
+        "timing_source": "measured_segment_audio_and_word_boundaries",
+        "segment_count": 2,
+        "boundary_count": 4,
+        "segments": [
+            {
+                "index": 1,
+                "start_seconds": 0.0,
+                "end_seconds": 1.5,
+                "duration_seconds": 1.5,
+                "boundaries": [
+                    {"text": "第一", "start_seconds": 0.1, "end_seconds": 0.5},
+                    {"text": "段", "start_seconds": 0.51, "end_seconds": 1.1},
+                ],
+            },
+            {
+                "index": 2,
+                "start_seconds": 1.5,
+                "end_seconds": 4.7,
+                "duration_seconds": 3.2,
+                "boundaries": [
+                    {"text": "第二", "start_seconds": 1.6, "end_seconds": 2.1},
+                    {"text": "段", "start_seconds": 2.11, "end_seconds": 4.2},
+                ],
+            },
+        ],
+    }
+
+    retimed = renderer._retime_manifest_for_audio(manifest, 4.7, speech_alignment=alignment)
+    sync = renderer._subtitle_audio_sync_report(
+        retimed,
+        4.7,
+        {"provider": "edge_tts"},
+        alignment,
+    )
+
+    assert [segment["duration_seconds"] for segment in retimed["script_segments"]] == [1.5, 3.2]
+    assert retimed["subtitle_timing_mode"] == "edge_word_boundary"
+    assert {item["source_segment"] for item in retimed["subtitle_items"]} == {1, 2}
+    assert sync["status"] == "passed"
+    assert sync["scene_audio_drift_seconds"] == 0.0
+    assert sync["precise_word_alignment"] is True
+
+
+def test_ffmpeg_renderer_creates_daily_source_visual_and_timeline(tmp_path):
+    renderer = FFMpegRenderer()
+    manifest = {
+        "brief_id": 999,
+        "duration_target_seconds": 8,
+        "source_contexts": [
+            {
+                "source_id": "S1",
+                "url": "https://truthsocial.com/@realDonaldTrump/116923602397013633",
+                "topic": "source-reviewed public item",
+                "summary": "Great News for America! House passes Trump-supported bill to make daylight savings time permanent:",
+            }
+        ],
+        "script_segments": [
+            {
+                "index": 1,
+                "kind": "signal",
+                "source_index": 0,
+                "text": "第一条先落在夏令时法案推进。他转发众议院通过永久夏令时相关法案的报道。",
+                "duration_seconds": 5,
+            },
+            {"index": 2, "kind": "show_close", "text": "Trump Plus。特朗普日更，继续追踪。", "duration_seconds": 3},
+        ],
+    }
+
+    scenes = renderer._build_scene_images(manifest, tmp_path, tmp_path)
+    renderer._write_scene_timeline(scenes, tmp_path)
+    renderer._write_runtime_narration_segments(manifest, scenes, tmp_path)
+
+    assert scenes[0]["visual_kind"] == "daily_source_visual"
+    assert Path(scenes[0]["path"]).exists()
+    timeline = json.loads((tmp_path / "scene_timeline.json").read_text(encoding="utf-8"))
+    narration_segments = json.loads((tmp_path / "narration_segments.json").read_text(encoding="utf-8"))
+    assert timeline[0]["start_seconds"] == 0
+    assert timeline[0]["end_seconds"] == 5
+    assert narration_segments[0]["visual_card"].endswith("scene_01.png")
+
+
+def test_ffmpeg_renderer_keeps_show_close_weight_below_story_segments():
+    renderer = FFMpegRenderer()
+
+    signal_weight = renderer._segment_speech_weight(
+        {
+            "kind": "signal",
+            "text": "第一条，白宫活动把安全叙事重新推到前台。",
+        }
+    )
+    close_weight = renderer._segment_speech_weight(
+        {
+            "kind": "show_close",
+            "text": "Trump Plus。今天这期，把重点讲清楚。",
+        }
+    )
+
+    assert close_weight < signal_weight
+
+
+def test_subtitle_generator_preserves_ascii_word_spacing(tmp_path):
+    result = SubtitleGenerator(max_chars=22).generate(
+        "今天看 NATO is stronger because Trump demanded more。",
+        tmp_path,
+        duration_target_seconds=4,
+    )
+    srt = Path(result["srt_path"]).read_text(encoding="utf-8")
+    assert "NATO is stronger" in srt
+    assert "NATOisstronger" not in srt
+
+
+def test_subtitle_generator_never_breaks_an_ascii_word_across_lines():
+    text = SubtitleGenerator(max_chars=14)._two_line_text("乔·克南是 CNBC《Squawk Box》主持人。")
+    assert "Sq\nuawk" not in text
+    assert "Squawk Box" in text
+
+
+def test_subtitle_generator_does_not_start_second_line_with_punctuation():
+    text = SubtitleGenerator(max_chars=14)._two_line_text("第四条，哥伦布雕像。特朗普说，哥伦布像站在白宫旁边的")
+    assert "\n，" not in text
+    assert "\n。" not in text
+
+
+def test_ffmpeg_renderer_applies_subtitle_filter(tmp_path):
+    srt_path = tmp_path / "subtitles.srt"
+    srt_path.write_text("1\n00:00:00,000 --> 00:00:02,000\n测试字幕\n", encoding="utf-8")
+    manifest = {
+        "subtitle_items": [{"index": 1, "start_seconds": 0, "end_seconds": 2, "text": "测试字幕"}],
+        "template_settings": {
+            "subtitle_style": {"font_size": 48, "margin_v": 120, "outline": 3},
+        }
+    }
+    subtitle_filter = FFMpegRenderer()._subtitle_filter(srt_path, manifest, tmp_path)
+    assert subtitle_filter is not None
+    assert "subtitles=" in subtitle_filter
+    assert "FontSize=16" in subtitle_filter
+    assert "MarginV=58" in subtitle_filter
 
 
 def test_script_readability_qa_detects_long_unsupported_assertive_wording():
@@ -2473,6 +3695,29 @@ def test_script_readability_qa_detects_long_unsupported_assertive_wording():
     assert report["qa_status"] == "blocked"
     assert report["long_sentence_count"] > 0
     assert report["blocking_errors"]
+
+
+def test_script_readability_qa_blocks_truncated_english_topics_and_daily_filler():
+    script = (
+        "特朗普日更。今天先看四件事：The Missouri Supre，先说结论。"
+        "这条发帖围绕I can’t believe Ma展开。后续要看对手会不会回应。"
+        "公开信息只能说明趋势。"
+    )
+    report = ScriptReadabilityQA().review(script)
+    assert report["qa_status"] == "blocked"
+    assert any("truncated English topic labels" in item for item in report["blocking_errors"])
+    assert any("generic daily filler" in item for item in report["blocking_errors"])
+
+
+def test_cover_translates_truncated_english_topics_and_includes_target_date(monkeypatch):
+    renderer = CardRenderer()
+    assert renderer._cover_headline_lines("The Missouri Supre！陆军代理部长人事！I can’t believe Ma") == [
+        "密苏里选区地图争议",
+        "陆军代理部长人事",
+        "玛丽亚节目变动",
+    ]
+    monkeypatch.setenv("TRUMPPLUS_TARGET_DATE", "2026-09-03")
+    assert renderer._cover_date_label({}) == "2026年9月3日"
 
 
 def test_subtitle_timing_qa_detects_overlong_subtitles():
@@ -2492,8 +3737,22 @@ def test_visual_template_qa_checks_png_labels(tmp_path):
     (tmp_path / "manifest.json").write_text(
         json.dumps(
             {
+                "template_settings": {
+                    "show_corner_compliance_label": False,
+                    "show_corner_source_label": False,
+                    "show_source_on_final_card": True,
+                    "show_compliance_on_final_card": True,
+                },
                 "safety_labels": ["信息整理卡 / AI 生成示意图"],
                 "source_cards": [{"source_id": "S1", "url": "https://example.org/source"}],
+                "visual_cards": [
+                    {
+                        "image_path": "card_04_sources.png",
+                        "is_sources_card": True,
+                        "contains_source_summary": True,
+                        "contains_compliance_summary": True,
+                    }
+                ],
                 "output_files": {"sources_card": "card_04_sources.png"},
             },
             ensure_ascii=False,
@@ -2504,6 +3763,53 @@ def test_visual_template_qa_checks_png_labels(tmp_path):
     assert report["qa_status"] == "passed"
     assert report["contains_ai_label"] is True
     assert report["contains_source_numbers"] is True
+    assert report["source_on_final_card"] is True
+    assert report["compliance_on_final_card"] is True
+
+
+def test_visual_template_qa_detects_unwanted_corner_label(tmp_path):
+    for filename in VisualTemplateQA.REQUIRED_FILES:
+        Image.new("RGB", (1920, 1080), (255, 255, 255)).save(tmp_path / filename)
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "template_settings": {
+                    "show_corner_compliance_label": False,
+                    "show_corner_source_label": False,
+                    "show_source_on_final_card": True,
+                    "show_compliance_on_final_card": True,
+                },
+                "safety_labels": ["信息整理卡 / AI 生成示意图"],
+                "source_cards": [{"source_id": "S1", "url": "https://example.org/source"}],
+                "visual_cards": [
+                    {"image_path": "cover.png", "is_sources_card": False, "corner_label_text": "AI生成新闻示意图"},
+                    {
+                        "image_path": "card_04_sources.png",
+                        "is_sources_card": True,
+                        "contains_source_summary": True,
+                        "contains_compliance_summary": True,
+                    },
+                ],
+                "output_files": {"sources_card": "card_04_sources.png"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    report = VisualTemplateQA().review(
+        tmp_path,
+        {
+            "resolution": {"width": 1920, "height": 1080},
+            "show_ai_label": True,
+            "show_source_numbers": True,
+            "show_corner_compliance_label": False,
+            "show_corner_source_label": False,
+            "show_source_on_final_card": True,
+            "show_compliance_on_final_card": True,
+        },
+    )
+    assert report["qa_status"] == "blocked"
+    assert report["main_cards_with_corner_label"] == ["cover.png"]
 
 
 def test_editorial_qa_includes_new_template_sections(client):
@@ -2705,6 +4011,78 @@ def test_daily_orchestrator_remote_dry_run_does_not_approve_or_publish(tmp_path)
     assert report["platform_package_path"] is None
 
 
+def test_daily_orchestrator_feed_mode_none_uses_existing_posts_only(tmp_path):
+    from app.jobs.daily_run_orchestrator import run_daily
+
+    report = run_daily("2026-06-13", "dry-run", "", str(tmp_path), feed_mode="none")
+    assert report["feed_mode"] == "none"
+    assert report["feed_item_count"] == 0
+    assert report["created_source_count"] == 0
+    assert report["accepted_source_count"] == 0
+    assert report["platform_publish_api_called"] is False
+    assert report["truth_social_direct_scraper_used"] is False
+
+
+def test_truth_auto_review_classifies_mock_empty_and_real_items():
+    now = datetime.now(timezone.utc)
+    mock = SourceReviewItem(
+        adapter_name="truth_fetcher",
+        source_name="Truth Social @realDonaldTrump",
+        source_url="https://example.test/mock-1",
+        retrieved_at=now,
+        raw_excerpt="mock text",
+        normalized_summary="mock text",
+        media_refs=[],
+        metadata_json={"truth_post_id": "mock-1"},
+    )
+    empty = SourceReviewItem(
+        adapter_name="truth_fetcher",
+        source_name="Truth Social @realDonaldTrump",
+        source_url="https://example.test/empty",
+        retrieved_at=now,
+        raw_excerpt=" ",
+        normalized_summary="",
+        media_refs=[],
+        metadata_json={"truth_post_id": "116700000000000000"},
+    )
+    real = SourceReviewItem(
+        adapter_name="truth_fetcher",
+        source_name="Truth Social @realDonaldTrump",
+        source_url="https://truthsocial.com/@realDonaldTrump/posts/116700000000000001",
+        retrieved_at=now,
+        raw_excerpt="A real public post with text.",
+        normalized_summary="A real public post with text.",
+        media_refs=[],
+        metadata_json={"truth_post_id": "116700000000000001"},
+    )
+
+    assert _decision_for_item(mock)["action"] == "reject"
+    assert _decision_for_item(empty)["action"] == "reject"
+    assert _decision_for_item(real)["action"] == "approve"
+    pure_rt = SourceReviewItem(
+        adapter_name="truth_fetcher",
+        source_name="Truth Social @realDonaldTrump",
+        source_url="https://truthsocial.com/@realDonaldTrump/posts/116700000000000002",
+        retrieved_at=now,
+        raw_excerpt="RT:",
+        normalized_summary="RT:",
+        media_refs=[],
+        metadata_json={"truth_post_id": "116700000000000002"},
+    )
+    assert _decision_for_item(pure_rt)["action"] == "reject"
+    pure_rt_with_body = SourceReviewItem(
+        adapter_name="truth_fetcher",
+        source_name="Truth Social @realDonaldTrump",
+        source_url="https://truthsocial.com/@realDonaldTrump/posts/116700000000000003",
+        retrieved_at=now,
+        raw_excerpt="RT @example: This is the reposted body, not original commentary.",
+        normalized_summary="RT @example: This is the reposted body, not original commentary.",
+        media_refs=[],
+        metadata_json={"truth_post_id": "116700000000000003"},
+    )
+    assert _decision_for_item(pure_rt_with_body)["action"] == "reject"
+
+
 def test_daily_run_index_service_writes_latest(tmp_path):
     run_dir = tmp_path / "2099-01-03"
     run_dir.mkdir(parents=True)
@@ -2771,6 +4149,28 @@ def test_daily_run_index_api_lists_latest(client):
             shutil.rmtree(run_dir)
 
 
+def test_trumpplus_automation_status_and_page(client):
+    status = client.get("/trumpplus/automation/status")
+    assert status.status_code == 200
+    payload = status.json()
+    assert payload["schedule"]["timezone"]
+    assert [step["key"] for step in payload["pipeline"]] == ["collect", "review", "video", "manual_publish"]
+    assert payload["compliance_boundaries"]["manual_publish_only"] is True
+    assert payload["compliance_boundaries"]["platform_publish_api_called"] is False
+
+    page = client.get("/trumpplus/automation")
+    assert page.status_code == 200
+    assert "Trump Plus 自动化流水线" in page.text
+    assert "运行全流程" in page.text
+    assert "Manual publish only" in page.text
+
+
+def test_trumpplus_automation_run_rejects_unknown_kind(client):
+    response = client.post("/trumpplus/automation/run", json={"kind": "publish"})
+    assert response.status_code == 400
+    assert "kind must be one of" in response.json()["detail"]
+
+
 def test_daily_orchestrator_remote_blocked_readiness_stops_intake(tmp_path):
     from app.jobs.daily_run_orchestrator import run_daily
 
@@ -2828,6 +4228,205 @@ def test_auto_topic_selector_rejects_weak_evidence_high_risk_topic():
     decision = AutoTopicSelector().select([topic])
     assert decision["selected_topic"] is None
     assert decision["candidates"][0]["auto_selection_status"] == "blocked"
+
+
+def test_auto_topic_selector_prefers_cohesive_multi_post_cluster_over_digest():
+    digest = {
+        "id": 1,
+        "title": "特朗普日更：今日 Truth Social 更新",
+        "selected_post_ids": [1, 2, 3],
+        "evidence_score": 0.0,
+        "risk_score": 0.15,
+        "platform_fit_score": 0.85,
+        "priority_score": 0.68,
+        "rationale": {"freshness": 1.0, "merge_key": "trumpplus daily digest", "news_value": 0.68},
+    }
+    cluster = {
+        "id": 2,
+        "title": "公开发帖议题：SAVE America Act 非公民投票执法争议",
+        "selected_post_ids": [4, 5, 6, 7],
+        "evidence_score": 0.45,
+        "risk_score": 0.3,
+        "platform_fit_score": 0.65,
+        "priority_score": 0.6,
+        "rationale": {"freshness": 1.0, "merge_key": "save_america_non_citizen_voting", "news_value": 0.6},
+    }
+    decision = AutoTopicSelector().select([digest, cluster])
+    assert decision["selected_topic"]["id"] == 2
+
+
+def test_auto_topic_selector_selects_two_distinct_media_rich_topics():
+    topics = [
+        {
+            "id": 1,
+            "title": "topic one",
+            "selected_post_ids": [11],
+            "evidence_score": 0.45,
+            "risk_score": 0.15,
+            "platform_fit_score": 0.85,
+            "priority_score": 0.8,
+            "rationale": {"freshness": 1.0, "merge_key": "one", "news_value": 0.8},
+        },
+        {
+            "id": 2,
+            "title": "topic two",
+            "selected_post_ids": [22],
+            "evidence_score": 0.45,
+            "risk_score": 0.15,
+            "platform_fit_score": 0.85,
+            "priority_score": 0.75,
+            "rationale": {"freshness": 1.0, "merge_key": "two", "news_value": 0.75},
+        },
+        {
+            "id": 3,
+            "title": "overlapping digest",
+            "selected_post_ids": [11, 22],
+            "evidence_score": 0.45,
+            "risk_score": 0.15,
+            "platform_fit_score": 0.85,
+            "priority_score": 0.7,
+            "rationale": {"freshness": 1.0, "merge_key": "trumpplus daily digest", "news_value": 0.7},
+        },
+    ]
+
+    decision = AutoTopicSelector().select_many(topics, limit=2, eligible_topic_ids={1, 2, 3})
+
+    assert [item["id"] for item in decision["selected_topics"]] == [1, 2]
+    assert decision["blocking_reason"] is None
+
+
+def test_auto_topic_selector_single_episode_keeps_daily_digest_only():
+    digest = {
+        "id": 1,
+        "title": "特朗普日更：今日 Truth Social 更新",
+        "selected_post_ids": [11, 22, 33, 44, 55],
+        "evidence_score": 0.45,
+        "risk_score": 0.15,
+        "platform_fit_score": 0.85,
+        "priority_score": 0.7,
+        "rationale": {"freshness": 1.0, "merge_key": "trumpplus daily digest", "news_value": 0.7},
+    }
+    fallback = {
+        "id": 2,
+        "title": "公开发帖议题：happy birthday mary queen of victories",
+        "summary": "Happy Birthday Mary, Queen of Victories!",
+        "selected_post_ids": [66],
+        "evidence_score": 0.45,
+        "risk_score": 0.15,
+        "platform_fit_score": 0.65,
+        "priority_score": 0.65,
+        "rationale": {"freshness": 1.0, "merge_key": "happy birthday mary queen of victories", "news_value": 1.0},
+    }
+
+    decision = AutoTopicSelector().select_many([digest, fallback], limit=1, eligible_topic_ids={1, 2})
+
+    assert [item["id"] for item in decision["selected_topics"]] == [1]
+    assert [item["id"] for item in decision["ranked_topics"]] == [1]
+
+
+def test_auto_topic_selector_deprioritizes_low_signal_birthday_topic():
+    topic = {
+        "id": 1,
+        "title": "公开发帖议题：happy birthday mary queen of victories",
+        "summary": "Happy Birthday Mary, Queen of Victories!",
+        "selected_post_ids": [1],
+        "evidence_score": 0.45,
+        "risk_score": 0.15,
+        "platform_fit_score": 0.65,
+        "priority_score": 0.65,
+        "rationale": {"freshness": 1.0, "merge_key": "happy birthday mary queen of victories", "news_value": 1.0},
+    }
+
+    scored = AutoTopicSelector().score_topic(topic)
+
+    assert scored["auto_selection_status"] == "deprioritized"
+    assert "low_signal_daily_greeting" in scored["auto_selection_reasons"]
+
+
+def test_social_media_asset_catalog_keeps_three_to_four_verified_originals(tmp_path):
+    import sqlite3
+
+    from PIL import Image
+
+    from app.services.social_media_asset_catalog import SocialMediaAssetCatalog
+
+    status_id = "117000000000000001"
+    media_dir = tmp_path / "media" / "2026-08-08" / status_id
+    media_dir.mkdir(parents=True)
+    paths = []
+    urls = []
+    for index in range(5):
+        path = media_dir / f"asset_{index}.jpg"
+        Image.new("RGB", (900, 1200), (20 + index * 10, 40, 80)).save(path, quality=95)
+        paths.append(str(path))
+        urls.append(f"https://static-assets.truthsocial.com/{status_id}/{index}.jpg")
+    cache_path = tmp_path / "truth.sqlite3"
+    connection = sqlite3.connect(cache_path)
+    connection.execute(
+        "CREATE TABLE truth_posts (id TEXT PRIMARY KEY, url TEXT, media_urls TEXT, local_media TEXT, archive_url TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO truth_posts VALUES (?, ?, ?, ?, ?)",
+        (
+            status_id,
+            f"https://truthsocial.com/@realDonaldTrump/{status_id}",
+            json.dumps(urls),
+            json.dumps(paths),
+            "https://trumpstruth.org/statuses/example",
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    assets = SocialMediaAssetCatalog(cache_path=cache_path, media_root=tmp_path / "media").assets_for_source(
+        f"https://truthsocial.com/@realDonaldTrump/posts/{status_id}", limit=4
+    )
+
+    assert len(assets) == 4
+    assert all(item["origin"] == "truth_social_original" for item in assets)
+    assert all(item["original_media_url"] for item in assets)
+    assert all(Path(item["local_path"]).exists() for item in assets)
+
+
+def test_ffmpeg_renderer_rotates_original_assets_and_fills_full_canvas(tmp_path):
+    from PIL import Image
+
+    renderer = FFMpegRenderer()
+    asset_paths = []
+    for index in range(4):
+        path = tmp_path / f"portrait_{index}.jpg"
+        Image.new("RGB", (900, 1200), (40 + index * 30, 80, 130)).save(path, quality=95)
+        asset_paths.append(path)
+    source = {
+        "source_id": "S1",
+        "url": "https://truthsocial.com/@realDonaldTrump/posts/117000000000000001",
+        "media_assets": [
+            {
+                "asset_id": f"asset-{index}",
+                "local_path": str(path),
+                "origin": "truth_social_original",
+            }
+            for index, path in enumerate(asset_paths)
+        ],
+    }
+    manifest = {
+        "brief_id": 123,
+        "source_contexts": [source],
+        "script_segments": [
+            {"index": index, "kind": kind, "source_index": 0, "text": f"第{index}段", "duration_seconds": 2}
+            for index, kind in enumerate(["signal", "signal_judgment", "china_view", "context"], start=1)
+        ],
+    }
+
+    scenes = renderer._build_scene_images(manifest, tmp_path, tmp_path)
+
+    assert [scene["source_asset_id"] for scene in scenes] == ["asset-0", "asset-1", "asset-2", "asset-3"]
+    assert len({scene["visual_kind"] for scene in scenes}) == 4
+    with Image.open(scenes[0]["path"]) as image:
+        assert image.size == (1920, 1080)
+        assert image.getpixel((10, 1070)) != (0, 0, 0)
+    coverage = renderer._story_visual_coverage(renderer._scene_timeline(scenes))
+    assert coverage["S1"]["real_source_media_count"] == 4
 
 
 def test_daily_run_report_and_manual_actions_endpoint(client, tmp_path):

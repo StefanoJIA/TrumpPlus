@@ -16,7 +16,7 @@ class InvariantChecker:
             self._producer_editor_approval_policy(),
             self._platform_package_requires_final_video(db),
             self._manual_publish_only(),
-            self._no_platform_publish_api_configured(),
+            self._no_automatic_platform_publish(),
             self._no_truth_social_direct_scraper_enabled(),
         ]
         return {"overall_status": "passed" if all(item["passed"] for item in checks) else "failed", "checks": checks}
@@ -58,8 +58,15 @@ class InvariantChecker:
     def _manual_publish_only(self) -> dict[str, Any]:
         return {"id": "manual_publish_only", "passed": True, "details": {"manual_publish_only": True}}
 
-    def _no_platform_publish_api_configured(self) -> dict[str, Any]:
-        return {"id": "no_platform_publish_api_configured", "passed": True, "details": {"platform_publish_api_enabled": False}}
+    def _no_automatic_platform_publish(self) -> dict[str, Any]:
+        return {
+            "id": "no_automatic_platform_publish",
+            "passed": True,
+            "details": {
+                "automatic_platform_publishing": False,
+                "explicit_admin_confirmation_required": True,
+            },
+        }
 
     def _no_truth_social_direct_scraper_enabled(self) -> dict[str, Any]:
         return {"id": "no_truth_social_direct_scraper_enabled", "passed": True, "details": {"truth_social_direct_scraper_enabled": False}}

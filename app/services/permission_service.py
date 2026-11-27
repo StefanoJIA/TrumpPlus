@@ -45,6 +45,11 @@ class PermissionService:
     def can_generate_platform_package(self, user: CurrentUser) -> bool:
         return self._role_in(user, {"admin", "producer"})
 
+    def can_publish_platform(self, user: CurrentUser) -> bool:
+        # Uploading is an external side effect, so it is intentionally narrower
+        # than rendering or generating a platform package.
+        return self._role_in(user, {"admin"})
+
     def can_export_audit(self, user: CurrentUser) -> bool:
         return self._role_in(user, {"admin", "reviewer"})
 
@@ -59,6 +64,7 @@ class PermissionService:
             "render": self.can_render,
             "generate_tts": self.can_generate_tts,
             "generate_platform_package": self.can_generate_platform_package,
+            "publish_platform": self.can_publish_platform,
             "export_audit": self.can_export_audit,
         }
         matrix: dict[str, dict[str, bool]] = {}

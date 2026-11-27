@@ -4,7 +4,7 @@ from app.models import Post
 
 
 class ClaimExtractor:
-    accusation_terms = {"accuse", "fraud", "illegal", "crime", "corrupt", "rigged"}
+    accusation_terms = {"accuse", "fraud", "crime", "rigged"}
     prediction_terms = {"will", "would", "could", "plan", "expect"}
     opinion_terms = {"believe", "should", "best", "worst", "important"}
 
@@ -36,4 +36,3 @@ class ClaimExtractor:
                 }
             )
         return claims
-

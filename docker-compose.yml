@@ -15,16 +15,48 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
   api:
     build: .
+    env_file:
+      - .env
     environment:
       DATABASE_URL: postgresql+psycopg://daily_truth:daily_truth@db:5432/daily_truth_brief
+      REDIS_URL: redis://redis:6379/0
       APP_ENV: local
     ports:
       - "8015:8000"
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_started
+
+  automation:
+    build: .
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://daily_truth:daily_truth@db:5432/daily_truth_brief
+      REDIS_URL: redis://redis:6379/0
+      APP_ENV: local
+      TRUMPPLUS_AUTOMATION_ENABLED: "true"
+      TRUMPPLUS_DAILY_RUN_MODE: local-auto
+      TRUMPPLUS_TTS_PROVIDER: edge_tts
+      TRUMPPLUS_TTS_VOICE: neutral_zh_male
+    command: ["sh", "-c", "alembic upgrade head && python -m app.jobs.trumpplus_automation"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
 volumes:
   postgres_data:
+  redis_data:

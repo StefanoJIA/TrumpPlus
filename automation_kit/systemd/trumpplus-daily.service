@@ -1,0 +1,13 @@
+[Unit]
+Description=TrumpPlus Daily Video Workflow
+After=network-online.target redis-server.service postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory={{REPO_DIR}}
+EnvironmentFile={{REPO_DIR}}/.env
+ExecStart=/bin/bash {{REPO_DIR}}/automation_kit/scripts/server_daily_run.sh
+TimeoutStartSec=10800
+StandardOutput=journal
+StandardError=journal

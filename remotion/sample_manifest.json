@@ -1,7 +1,7 @@
 {
   "brief_id": 1,
   "title": "Daily Truth Brief sample",
-  "duration_target_seconds": 60,
+  "duration_target_seconds": 90,
   "aspect_ratio": "9:16",
   "script_segments": [
     {
@@ -47,4 +47,3 @@
     "cover": "cover.png"
   }
 }
-

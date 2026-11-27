@@ -23,6 +23,7 @@ def _inject_sync(workspace_id: str) -> int:
     try:
         resolved_workspace_id = _resolve_workspace_id(db, workspace_id)
         for post in get_uninjected_posts(limit=20):
+            metadata = dict(post.get("metadata") or {})
             existing = (
                 db.query(SourceReviewItem)
                 .filter(
@@ -37,7 +38,7 @@ def _inject_sync(workspace_id: str) -> int:
                     adapter_name="truth_fetcher",
                     source_name="Truth Social @realDonaldTrump",
                     source_url=post["url"],
-                    archive_url="",
+                    archive_url=post.get("archive_url") or "",
                     retrieved_at=_parse_datetime(post.get("created_at")),
                     raw_excerpt=(post.get("text") or "")[:500],
                     normalized_summary=(post.get("text") or "")[:1000],
@@ -46,9 +47,11 @@ def _inject_sync(workspace_id: str) -> int:
                     human_status="pending",
                     metadata_json={
                         "truth_post_id": post["id"],
+                        "archive_url": post.get("archive_url") or "",
                         "fetched_at": post.get("fetched_at"),
                         "media_urls": post.get("media_urls", []),
                         "local_media": post.get("local_media", []),
+                        "truth_fetch_metadata": metadata,
                         "requires_human_source_review": True,
                     },
                 )
@@ -120,4 +123,3 @@ def _add_audit(db: Any, item: SourceReviewItem, action: str, note: str) -> None:
             note=note,
         )
     )
-
