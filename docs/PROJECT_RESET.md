@@ -45,7 +45,7 @@ bash scripts/reset_runtime_data.sh --with-volumes
 2. Bilibili browser upload is UI automation and can break when the creator page changes. It is prepare-only by default and requires a manual login profile.
 3. YouTube upload is not implemented. Keep generated YouTube metadata as a package artifact until an OAuth uploader and private/draft safety gate are tested.
 4. Edge TTS and fresh-source collection depend on external network availability. A failed fresh collection must block production rather than reuse an old episode.
-5. Docker was not running during the 2026-11-26 reset, so any existing Docker volumes on this Mac were not removed. Run the volume reset command after Docker starts if those records must also be erased.
+5. The 2026-11-26 reset removed the local TrumpPlus PostgreSQL volume. Run the volume reset command on each future host when its database state must also be erased.
 
 ## Repository Rule
 
